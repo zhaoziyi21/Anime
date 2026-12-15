@@ -1,0 +1,541 @@
+"use client";
+
+import { useCallback, useEffect, useRef, useState } from "react";
+import { useRouter } from "next/navigation";
+import {
+  ReactFlow,
+  Background,
+  BackgroundVariant,
+  Controls,
+  applyNodeChanges,
+  applyEdgeChanges,
+  addEdge,
+  useReactFlow,
+  type NodeChange,
+  type EdgeChange,
+  type Connection,
+} from "@xyflow/react";
+import "@xyflow/react/dist/style.css";
+import {
+  ChevronDown,
+  Plus,
+  ShoppingBag,
+  Download,
+  Share2,
+  Undo2,
+  Redo2,
+  Save,
+  Trash2,
+} from "lucide-react";
+import { NodeView } from "./NodeView";
+import { EdgeView } from "./EdgeView";
+import type { CanvasRFNode, CanvasRFEdge } from "@/lib/canvasTypes";
+import { NODE_TYPE_LABELS, type NodeType } from "@/lib/nodeTypes";
+import { randomUUID } from "@/lib/uuid";
+import { NodeEditorPanel } from "./NodeEditorPanel";
+import { ScriptNodePanel } from "./ScriptNodePanel";
+import { EditorNodePanel } from "./EditorNodePanel";
+import { AssetsPanel } from "./AssetsPanel";
+import { LibraryPanel } from "./LibraryPanel";
+import { PublishDialog } from "@/components/works/PublishDialog";
+
+const nodeTypes = { base: NodeView };
+const edgeTypes = { base: EdgeView };
+
+type PanelKey = "nodes" | "assets" | "library";
+type ProjectCanvas = { id: string; name: string };
+
+export function CanvasEditor({ canvasId }: { canvasId: string }) {
+  const router = useRouter();
+  const { screenToFlowPosition, fitView, deleteElements } = useReactFlow();
+
+  const [nodes, setNodes] = useState<CanvasRFNode[]>([]);
+  const [edges, setEdges] = useState<CanvasRFEdge[]>([]);
+  const [loaded, setLoaded] = useState(false);
+  const [canvasName, setCanvasName] = useState("");
+  const [projectId, setProjectId] = useState("");
+  const [projectCanvases, setProjectCanvases] = useState<ProjectCanvas[]>([]);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
+  const [panel, setPanel] = useState<PanelKey>("nodes");
+  const [saving, setSaving] = useState(false);
+  const [publishing, setPublishing] = useState(false);
+
+  const nodesRef = useRef(nodes);
+  const edgesRef = useRef(edges);
+  const undoStack = useRef<{ nodes: CanvasRFNode[]; edges: CanvasRFEdge[] }[]>([]);
+  const redoStack = useRef<{ nodes: CanvasRFNode[]; edges: CanvasRFEdge[] }[]>([]);
+  const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const dirtyRef = useRef(false);
+  const deleteSnapshotRef = useRef<{ nodes: CanvasRFNode[]; edges: CanvasRFEdge[] } | null>(
+    null,
+  );
+
+  const setNodesAndRef = useCallback((next: CanvasRFNode[]) => {
+    nodesRef.current = next;
+    setNodes(next);
+  }, []);
+  const setEdgesAndRef = useCallback((next: CanvasRFEdge[]) => {
+    edgesRef.current = next;
+    setEdges(next);
+  }, []);
+
+  const scheduleSave = useCallback(() => {
+    dirtyRef.current = true;
+    setSaving(true);
+    if (saveTimer.current) clearTimeout(saveTimer.current);
+    saveTimer.current = setTimeout(() => {
+      void saveNow();
+    }, 800);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [canvasId]);
+
+  const saveNow = useCallback(async () => {
+    if (saveTimer.current) clearTimeout(saveTimer.current);
+    const body = JSON.stringify({
+      nodes: nodesRef.current.map((n) => ({
+        id: n.id,
+        type: (n.data.type ?? "TEXT") as NodeType,
+        position: { x: n.position.x, y: n.position.y },
+        data: n.data,
+      })),
+      edges: edgesRef.current.map((e) => ({
+        id: e.id,
+        source: e.source,
+        target: e.target,
+      })),
+    });
+    await fetch(`/api/canvases/${canvasId}/state`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body,
+    }).catch(() => {});
+    dirtyRef.current = false;
+    setSaving(false);
+  }, [canvasId]);
+
+  const commit = useCallback(
+    (n: CanvasRFNode[], e: CanvasRFEdge[]) => {
+      undoStack.current.push({ nodes: n, edges: e });
+      if (undoStack.current.length > 60) undoStack.current.shift();
+      redoStack.current = [];
+      scheduleSave();
+    },
+    [scheduleSave],
+  );
+
+  // 初始加载
+  useEffect(() => {
+    fetch(`/api/canvases/${canvasId}`)
+      .then((r) => r.json())
+      .then((d) => {
+        if (!d.canvas) return;
+        setCanvasName(d.canvas.name);
+        setProjectId(d.canvas.projectId);
+        setNodesAndRef(
+          d.nodes.map((n: any) => ({
+            id: n.id,
+            type: "base",
+            position: n.position,
+            data: { type: n.type, ...n.data },
+          })),
+        );
+        setEdgesAndRef(
+          d.edges.map((e: any) => ({
+            id: e.id,
+            source: e.source,
+            target: e.target,
+            type: "base",
+          })),
+        );
+        setLoaded(true);
+      });
+  }, [canvasId, setNodesAndRef, setEdgesAndRef]);
+
+  useEffect(() => {
+    if (projectId) {
+      fetch(`/api/projects/${projectId}`)
+        .then((r) => r.json())
+        .then((d) => {
+          setProjectCanvases(d.project?.canvases ?? []);
+        })
+        .catch(() => {});
+    }
+  }, [projectId]);
+
+  // 离开前保存
+  useEffect(() => {
+    const handler = () => {
+      if (dirtyRef.current) void saveNow();
+    };
+    window.addEventListener("beforeunload", handler);
+    return () => window.removeEventListener("beforeunload", handler);
+  }, [saveNow]);
+
+  function onNodesChange(changes: NodeChange<CanvasRFNode>[]) {
+    const next = applyNodeChanges(changes, nodesRef.current);
+    setNodesAndRef(next);
+    // 删除节点由 onDelete 统一提交（React Flow 会同时下发连线删除，
+    // 保证节点与连线在一次撤销里一并恢复）。
+    const structural = changes.some((c) => c.type === "add" || c.type === "replace");
+    if (structural) commit(next, edgesRef.current);
+  }
+
+  function onEdgesChange(changes: EdgeChange<CanvasRFEdge>[]) {
+    const next = applyEdgeChanges(changes, edgesRef.current);
+    setEdgesAndRef(next);
+    // 删除连线同样由 onDelete 统一提交，避免撤销栈重复记录。
+  }
+
+  function onConnect(conn: Connection) {
+    const next = addEdge(
+      { ...conn, id: randomUUID(), type: "base" },
+      edgesRef.current,
+    );
+    setEdgesAndRef(next);
+    commit(nodesRef.current, next);
+  }
+
+  function onNodeDragStop() {
+    commit(nodesRef.current, edgesRef.current);
+  }
+
+  function onSelectionChange({ nodes: sel, edges: selEdges }: { nodes: CanvasRFNode[]; edges: CanvasRFEdge[] }) {
+    setSelectedId(sel.length === 1 ? sel[0].id : null);
+    setSelectedEdgeId(selEdges.length === 1 ? selEdges[0].id : null);
+  }
+
+  function addNode(type: NodeType, pos?: { x: number; y: number }, extra?: object) {
+    const id = randomUUID();
+    const node: CanvasRFNode = {
+      id,
+      type: "base",
+      position: pos ?? { x: 120 + Math.random() * 160, y: 100 + Math.random() * 160 },
+      data: { type, label: NODE_TYPE_LABELS[type], prompt: "", ...extra },
+    };
+    const next = [...nodesRef.current, node];
+    setNodesAndRef(next);
+    commit(next, edgesRef.current);
+    setSelectedId(id);
+  }
+
+  function updateNodeData(id: string, patch: Record<string, unknown>) {
+    const next = nodesRef.current.map((n) =>
+      n.id === id ? { ...n, data: { ...n.data, ...patch } } : n,
+    );
+    setNodesAndRef(next);
+    commit(next, edgesRef.current);
+  }
+
+  // 删除统一走 deleteElements：会一并清理相关连线，并触发 onDelete 记录一次撤销。
+  function deleteNode(id: string) {
+    void deleteElements({ nodes: [{ id }] });
+  }
+
+  function deleteEdge(id: string) {
+    void deleteElements({ edges: [{ id }] });
+  }
+
+  function deleteSelected() {
+    if (selectedId) deleteNode(selectedId);
+    else if (selectedEdgeId) deleteEdge(selectedEdgeId);
+  }
+
+  async function onBeforeDelete() {
+    // 在删除前快照，供 onDelete 生成单次撤销记录（节点与连线一起恢复）。
+    deleteSnapshotRef.current = {
+      nodes: nodesRef.current,
+      edges: edgesRef.current,
+    };
+    return true;
+  }
+
+  function onDelete({
+    nodes: deletedNodes,
+    edges: deletedEdges,
+  }: {
+    nodes: CanvasRFNode[];
+    edges: CanvasRFEdge[];
+  }) {
+    const snapshot = deleteSnapshotRef.current;
+    deleteSnapshotRef.current = null;
+    if (snapshot) {
+      undoStack.current.push(snapshot);
+      if (undoStack.current.length > 60) undoStack.current.shift();
+      redoStack.current = [];
+    }
+    if (deletedNodes.some((n) => n.id === selectedId)) setSelectedId(null);
+    if (deletedEdges.some((e) => e.id === selectedEdgeId)) setSelectedEdgeId(null);
+    scheduleSave();
+  }
+
+  function onDrop(e: React.DragEvent) {
+    e.preventDefault();
+    const raw = e.dataTransfer.getData("application/anime-asset");
+    if (!raw) return;
+    const asset = JSON.parse(raw) as { id: string; name: string; kind: string };
+    const kindToType: Record<string, NodeType> = {
+      IMAGE: "IMAGE",
+      VIDEO: "VIDEO",
+      AUDIO: "AUDIO",
+      TEXT: "TEXT",
+    };
+    const type = kindToType[asset.kind] ?? "TEXT";
+    const pos = screenToFlowPosition({ x: e.clientX, y: e.clientY });
+    addNode(type, pos, { assetId: asset.id, label: asset.name });
+  }
+
+  function undo() {
+    const prev = undoStack.current.pop();
+    if (!prev) return;
+    redoStack.current.push({ nodes: nodesRef.current, edges: edgesRef.current });
+    setNodesAndRef(prev.nodes);
+    setEdgesAndRef(prev.edges);
+    scheduleSave();
+  }
+  function redo() {
+    const next = redoStack.current.pop();
+    if (!next) return;
+    undoStack.current.push({ nodes: nodesRef.current, edges: edgesRef.current });
+    setNodesAndRef(next.nodes);
+    setEdgesAndRef(next.edges);
+    scheduleSave();
+  }
+
+  useEffect(() => {
+    function onKey(e: KeyboardEvent) {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z" && !e.shiftKey) {
+        e.preventDefault();
+        undo();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z" && e.shiftKey) {
+        e.preventDefault();
+        redo();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+        e.preventDefault();
+        void saveNow();
+      } else if (e.key.toLowerCase() === "f") {
+        e.preventDefault();
+        void fitView();
+      }
+    }
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [saveNow, fitView]);
+
+  async function renameCanvas(name: string) {
+    if (!name.trim()) return;
+    setCanvasName(name);
+    await fetch(`/api/canvases/${canvasId}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name }),
+    }).catch(() => {});
+  }
+
+  async function addCanvas() {
+    const res = await fetch(`/api/projects/${projectId}/canvases`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: `画布 ${projectCanvases.length + 1}` }),
+    });
+    if (res.ok) {
+      const d = await res.json();
+      router.push(`/canvas/${d.canvas.id}`);
+    }
+  }
+
+  const selectedNode = selectedId ? nodes.find((n) => n.id === selectedId) : null;
+
+  return (
+    <div className="flex h-screen w-screen flex-col bg-ink-50">
+      {/* 顶栏 */}
+      <div className="flex h-12 items-center justify-between border-b border-ink-200 bg-white px-3">
+        <div className="flex items-center gap-2">
+          <button
+            onClick={() => router.push("/projects")}
+            className="rounded px-2 py-1 text-sm text-ink-500 hover:bg-ink-50"
+            title="返回项目"
+          >
+            项目
+          </button>
+          <input
+            value={canvasName}
+            onChange={(e) => setCanvasName(e.target.value)}
+            onBlur={(e) => renameCanvas(e.target.value)}
+            className="w-40 rounded-md border border-transparent bg-transparent px-2 py-1 text-sm font-medium text-ink-800 outline-none hover:border-ink-200 focus:border-brand"
+          />
+          <div className="relative group">
+            <button className="flex items-center gap-1 rounded px-2 py-1 text-sm text-ink-500 hover:bg-ink-50">
+              <ChevronDown className="h-3.5 w-3.5" />
+            </button>
+            <div className="absolute left-0 top-full z-20 hidden w-44 rounded-lg border border-ink-200 bg-white p-1 shadow-soft group-hover:block">
+              {projectCanvases.map((c) => (
+                <button
+                  key={c.id}
+                  onClick={() => router.push(`/canvas/${c.id}`)}
+                  className={`block w-full rounded px-3 py-1.5 text-left text-sm ${
+                    c.id === canvasId ? "bg-brand-50 text-brand-600" : "text-ink-600 hover:bg-ink-50"
+                  }`}
+                >
+                  {c.name}
+                </button>
+              ))}
+              <button
+                onClick={addCanvas}
+                className="flex w-full items-center gap-1.5 rounded px-3 py-1.5 text-left text-sm text-ink-500 hover:bg-ink-50"
+              >
+                <Plus className="h-3.5 w-3.5" /> 新建画布
+              </button>
+            </div>
+          </div>
+        </div>
+        <div className="flex items-center gap-2">
+          <span className="text-xs text-ink-400">{saving ? "保存中…" : "已保存"}</span>
+          <button onClick={undo} className="rounded p-1.5 text-ink-500 hover:bg-ink-50" title="撤销 Ctrl+Z">
+            <Undo2 className="h-4 w-4" />
+          </button>
+          <button onClick={redo} className="rounded p-1.5 text-ink-500 hover:bg-ink-50" title="重做 Ctrl+Shift+Z">
+            <Redo2 className="h-4 w-4" />
+          </button>
+          <button onClick={() => void saveNow()} className="rounded p-1.5 text-ink-500 hover:bg-ink-50" title="保存 Ctrl+S">
+            <Save className="h-4 w-4" />
+          </button>
+          <button
+            onClick={deleteSelected}
+            disabled={!selectedId && !selectedEdgeId}
+            className="rounded p-1.5 text-ink-500 hover:bg-red-50 hover:text-red-600 disabled:cursor-not-allowed disabled:opacity-40"
+            title="删除所选节点或连线（Delete）"
+          >
+            <Trash2 className="h-4 w-4" />
+          </button>
+          <span className="mx-1 h-5 w-px bg-ink-200" />
+          <button className="rounded p-1.5 text-ink-500 hover:bg-ink-50" title="超市">
+            <ShoppingBag className="h-4 w-4" />
+          </button>
+          <button className="rounded p-1.5 text-ink-500 hover:bg-ink-50" title="下载">
+            <Download className="h-4 w-4" />
+          </button>
+          <button
+            onClick={() => setPublishing(true)}
+            className="rounded p-1.5 text-ink-500 hover:bg-ink-50"
+            title="发布"
+          >
+            <Share2 className="h-4 w-4" />
+          </button>
+        </div>
+      </div>
+
+      {/* 画布区 */}
+      <div
+        className="relative flex-1"
+        onDrop={onDrop}
+        onDragOver={(e) => {
+          e.preventDefault();
+          e.dataTransfer.dropEffect = "copy";
+        }}
+      >
+        {loaded && (
+          <ReactFlow
+            nodes={nodes}
+            edges={edges}
+            nodeTypes={nodeTypes}
+            edgeTypes={edgeTypes}
+            onNodesChange={onNodesChange}
+            onEdgesChange={onEdgesChange}
+            onConnect={onConnect}
+            onNodeDragStop={onNodeDragStop}
+            onSelectionChange={onSelectionChange}
+            onBeforeDelete={onBeforeDelete}
+            onDelete={onDelete}
+            deleteKeyCode={["Backspace", "Delete"]}
+            fitView
+            proOptions={{ hideAttribution: true }}
+            minZoom={0.2}
+            maxZoom={2}
+          >
+            <Background variant={BackgroundVariant.Dots} gap={22} size={1.5} color="#d8d5cd" />
+            <Controls />
+          </ReactFlow>
+        )}
+
+        {/* 节点输入框 */}
+        {selectedNode && selectedNode.data.type === "SCRIPT" ? (
+          <ScriptNodePanel
+            node={selectedNode}
+            onClose={() => setSelectedId(null)}
+            onChange={(patch) => updateNodeData(selectedNode.id, patch)}
+            onDelete={() => deleteNode(selectedNode.id)}
+          />
+        ) : selectedNode && selectedNode.data.type === "EDITOR" ? (
+          <EditorNodePanel
+            node={selectedNode}
+            onClose={() => setSelectedId(null)}
+            onChange={(patch) => updateNodeData(selectedNode.id, patch)}
+            onDelete={() => deleteNode(selectedNode.id)}
+          />
+        ) : selectedNode ? (
+          <NodeEditorPanel
+            node={selectedNode}
+            onClose={() => setSelectedId(null)}
+            onChange={(patch) => updateNodeData(selectedNode.id, patch)}
+            onSpawn={(type, data, pos) => addNode(type, pos, data)}
+            onDelete={() => deleteNode(selectedNode.id)}
+          />
+        ) : null}
+      </div>
+
+      {/* 底部面板 */}
+      <div className="absolute bottom-3 left-1/2 -translate-x-1/2">
+        <div className="flex overflow-hidden rounded-xl border border-ink-200 bg-white shadow-soft">
+          {(["nodes", "assets", "library"] as PanelKey[]).map((p) => (
+            <button
+              key={p}
+              onClick={() => setPanel(p)}
+              className={`px-4 py-2 text-sm transition ${
+                panel === p ? "bg-brand text-white" : "text-ink-600 hover:bg-ink-50"
+              }`}
+            >
+              {p === "nodes" ? "节点" : p === "assets" ? "资产" : "素材库"}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* 面板内容 */}
+      <div className="absolute bottom-14 left-1/2 w-[520px] -translate-x-1/2 rounded-xl border border-ink-200 bg-white p-3 shadow-soft">
+        {panel === "nodes" ? (
+          <div className="grid grid-cols-3 gap-2">
+            {(["TEXT", "IMAGE", "VIDEO", "AUDIO", "EDITOR", "SCRIPT"] as NodeType[]).map(
+              (t) => (
+                <button
+                  key={t}
+                  onClick={() => {
+                    addNode(t);
+                    setPanel("library");
+                  }}
+                  className="rounded-lg border border-ink-200 px-3 py-2 text-sm text-ink-700 transition hover:border-brand hover:text-brand"
+                >
+                  {NODE_TYPE_LABELS[t]}
+                </button>
+              ),
+            )}
+          </div>
+        ) : panel === "assets" ? (
+          <AssetsPanel onAdd={(asset) => addNode(asset.kind === "IMAGE" ? "IMAGE" : asset.kind === "VIDEO" ? "VIDEO" : asset.kind === "AUDIO" ? "AUDIO" : "TEXT", undefined, { assetId: asset.id, label: asset.name })} />
+        ) : (
+          <LibraryPanel onAdd={(asset) => addNode(asset.kind === "IMAGE" ? "IMAGE" : asset.kind === "VIDEO" ? "VIDEO" : asset.kind === "AUDIO" ? "AUDIO" : "TEXT", undefined, { assetId: asset.id, label: asset.name })} />
+        )}
+      </div>
+
+      {publishing && (
+        <PublishDialog
+          canvasId={canvasId}
+          defaultTitle={canvasName}
+          onClose={() => setPublishing(false)}
+          onPublished={() => setPublishing(false)}
+        />
+      )}
+    </div>
+  );
+}

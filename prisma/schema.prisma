@@ -1,0 +1,320 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+enum UserRole {
+  USER
+  ADMIN
+}
+
+enum AssetKind {
+  IMAGE
+  VIDEO
+  AUDIO
+  TEXT
+}
+
+enum CardType {
+  ROLE
+  SCENE
+  ITEM
+  STYLE
+  VOICE
+  SET
+}
+
+model User {
+  id           String   @id @default(cuid())
+  account      String   @unique
+  email        String?  @unique
+  passwordHash String
+  role         UserRole @default(USER)
+  balanceCents Int      @default(0)
+  frozenCents  Int      @default(0)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  assets       Asset[]
+  categories   Category[]
+  cards        Card[]
+  projects     Project[]
+  jobs         Job[]
+  transactions Transaction[]
+  rechargeOrders RechargeOrder[]
+  works        Work[]
+  favorites    Favorite[]
+  folders      Folder[]
+}
+
+model Asset {
+  id        String    @id @default(cuid())
+  userId    String
+  name      String
+  mimeType  String
+  kind      AssetKind
+  ext       String
+  size      Int
+  path      String
+  hidden    Boolean   @default(false)
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+
+  user       User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  categories AssetCategory[]
+  cardImages CardImage[]
+
+  @@index([userId])
+  @@index([userId, kind])
+}
+
+model Category {
+  id        String   @id @default(cuid())
+  userId    String
+  name      String
+  createdAt DateTime @default(now())
+
+  user   User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  assets AssetCategory[]
+  cards  CardCategory[]
+
+  @@index([userId])
+}
+
+model AssetCategory {
+  assetId    String
+  categoryId String
+  asset      Asset    @relation(fields: [assetId], references: [id], onDelete: Cascade)
+  category   Category @relation(fields: [categoryId], references: [id], onDelete: Cascade)
+
+  @@id([assetId, categoryId])
+}
+
+model Card {
+  id           String    @id @default(cuid())
+  userId       String
+  type         CardType
+  name         String
+  data         String    @default("{}")
+  coverAssetId String?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  user       User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  images     CardImage[]
+  categories CardCategory[]
+  setMembers SetCardMember[] @relation("SetCard")
+  memberOf   SetCardMember[] @relation("Member")
+
+  @@index([userId, type])
+}
+
+model CardImage {
+  id      String @id @default(cuid())
+  cardId  String
+  assetId String
+  order   Int    @default(0)
+
+  card  Card  @relation(fields: [cardId], references: [id], onDelete: Cascade)
+  asset Asset @relation(fields: [assetId], references: [id], onDelete: Cascade)
+
+  @@unique([cardId, order])
+}
+
+model CardCategory {
+  cardId     String
+  categoryId String
+  card       Card     @relation(fields: [cardId], references: [id], onDelete: Cascade)
+  category   Category @relation(fields: [categoryId], references: [id], onDelete: Cascade)
+
+  @@id([cardId, categoryId])
+}
+
+model SetCardMember {
+  id        String @id @default(cuid())
+  setCardId String
+  memberId  String
+  role      String
+
+  setCard Card @relation("SetCard", fields: [setCardId], references: [id], onDelete: Cascade)
+  member  Card @relation("Member", fields: [memberId], references: [id], onDelete: Cascade)
+
+  @@unique([setCardId, memberId, role])
+}
+
+model Project {
+  id           String    @id @default(cuid())
+  userId       String
+  folderId     String?
+  name         String
+  description  String    @default("")
+  coverAssetId String?
+  deletedAt    DateTime?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  user     User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  folder   Folder?  @relation(fields: [folderId], references: [id], onDelete: SetNull)
+  canvases Canvas[]
+
+  @@index([userId])
+  @@index([deletedAt])
+  @@index([folderId])
+}
+
+model Folder {
+  id        String   @id @default(cuid())
+  userId    String
+  name      String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user     User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  projects Project[]
+
+  @@index([userId])
+}
+
+model Canvas {
+  id        String   @id @default(cuid())
+  projectId String
+  name      String
+  order     Int      @default(0)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  project Project     @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  nodes   CanvasNode[]
+  edges   CanvasEdge[]
+
+  @@index([projectId])
+}
+
+model CanvasNode {
+  id        String   @id @default(cuid())
+  canvasId  String
+  type      String
+  positionX Float    @default(0)
+  positionY Float    @default(0)
+  data      String   @default("{}")
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  canvas Canvas @relation(fields: [canvasId], references: [id], onDelete: Cascade)
+
+  @@index([canvasId])
+}
+
+model CanvasEdge {
+  id        String   @id @default(cuid())
+  canvasId  String
+  source    String
+  target    String
+  createdAt DateTime @default(now())
+
+  canvas Canvas @relation(fields: [canvasId], references: [id], onDelete: Cascade)
+
+  @@index([canvasId])
+}
+
+enum JobStatus {
+  QUEUED
+  RUNNING
+  SUCCESS
+  FAILED
+  CANCELLED
+}
+
+model Job {
+  id           String    @id @default(cuid())
+  userId       String
+  type         String
+  modelId      String
+  status       JobStatus @default(QUEUED)
+  payload      String
+  result       String?
+  error        String?
+  progress     Int       @default(0)
+  retryCount   Int       @default(0)
+  vendorTaskId String?
+  costCents    Int       @default(0)
+  usage        String?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+  claimedAt    DateTime?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([status])
+}
+
+model Transaction {
+  id           String   @id @default(cuid())
+  userId       String
+  kind         String
+  amountCents  Int
+  balanceCents Int
+  jobId        String?
+  remark       String
+  createdAt    DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+model RechargeOrder {
+  id             String    @id @default(cuid())
+  userId         String
+  orderNo        String    @unique
+  amountCents    Int
+  method         String
+  status         String    @default("PENDING")
+  remark         String?
+  voucherAssetId String?
+  createdAt      DateTime  @default(now())
+  confirmedAt    DateTime?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([status])
+}
+
+model Work {
+  id          String   @id @default(cuid())
+  userId      String
+  canvasId    String?
+  title       String
+  description String   @default("")
+  coverAssetId String?
+  mp4AssetId  String?
+  isPublic    Boolean  @default(false)
+  status      String   @default("published")
+  duration    Int      @default(0)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  user      User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  favorites Favorite[]
+
+  @@index([userId])
+  @@index([isPublic, createdAt])
+}
+
+model Favorite {
+  id        String   @id @default(cuid())
+  userId    String
+  workId    String
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  work Work @relation(fields: [workId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, workId])
+}

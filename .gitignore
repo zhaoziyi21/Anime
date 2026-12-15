@@ -1,0 +1,15 @@
+node_modules/
+.next/
+out/
+dist/
+*.log
+.env
+.env.local
+.env.production
+prisma/dev.db
+prisma/dev.db-journal
+storage/
+public/generated/
+public/templates/
+tsconfig.tsbuildinfo
+.pnpm-store/

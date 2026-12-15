@@ -1,0 +1,103 @@
+import type {
+  TextPayload,
+  ImagePayload,
+  VideoPayload,
+  AudioPayload,
+  TextResult,
+  BinaryResult,
+} from "./types";
+
+const TINY_PNG = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==",
+  "base64",
+);
+
+function sleep(ms: number) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+export async function mockText(p: TextPayload): Promise<TextResult> {
+  await sleep(400);
+  const text = p.jsonMode
+    ? JSON.stringify(mockShots())
+    : `【测试文本】${p.prompt}\n\n（内置测试模型生成的占位内容，用于验证生成链路。）`;
+  return {
+    kind: "text",
+    text,
+    usage: {
+      promptTokens: Math.max(1, Math.ceil(p.prompt.length / 4)),
+      completionTokens: Math.max(1, Math.ceil(text.length / 4)),
+    },
+  };
+}
+
+function mockShots() {
+  return [
+    {
+      index: 1,
+      duration: 6,
+      sceneDesc: "雨夜街头，少年剑客缓步走入巷口，斗笠压低遮住半张脸",
+      shotSize: "全景",
+      lighting: "冷蓝调月夜，雨丝漫射",
+      lines: [{ type: "narration", text: "这座城，已经很久没有下过这样的雨了。", characterCardId: null }],
+      sfx: "雨声",
+      cameraMove: "推镜",
+    },
+    {
+      index: 2,
+      duration: 5,
+      sceneDesc: "剑客抬头，眼神凌厉，右手按在剑柄上",
+      shotSize: "近景",
+      lighting: "一道闪电照亮面庞",
+      lines: [{ type: "dialogue", text: "出来吧。", characterCardId: null }],
+      sfx: "雷声",
+      cameraMove: "固定机位",
+    },
+    {
+      index: 3,
+      duration: 8,
+      sceneDesc: "巷尾黑影缓缓现身，两人对峙，气氛凝固",
+      shotSize: "中景",
+      lighting: "逆光剪影，冷雾弥漫",
+      lines: [{ type: "narration", text: "命运的齿轮，在这一刻开始转动。", characterCardId: null }],
+      sfx: "无",
+      cameraMove: "摇镜",
+    },
+  ];
+}
+
+export async function mockImage(p: ImagePayload): Promise<BinaryResult> {
+  await sleep(600);
+  return {
+    kind: "binary",
+    data: TINY_PNG,
+    mimeType: "image/png",
+    ext: "png",
+    usage: { images: p.count || 1, width: p.width, height: p.height },
+  };
+}
+
+export async function mockVideo(p: VideoPayload): Promise<BinaryResult> {
+  await sleep(900);
+  const data = Buffer.from(`mock video ${p.seconds}s`, "utf8");
+  return {
+    kind: "binary",
+    data,
+    mimeType: "video/mp4",
+    ext: "mp4",
+    usage: { seconds: p.seconds || 5 },
+  };
+}
+
+export async function mockAudio(p: AudioPayload): Promise<BinaryResult> {
+  await sleep(500);
+  const text = p.text || p.prompt || "音频";
+  const data = Buffer.from(`mock audio: ${text}`, "utf8");
+  return {
+    kind: "binary",
+    data,
+    mimeType: "audio/mpeg",
+    ext: "mp3",
+    usage: { chars: text.length },
+  };
+}
