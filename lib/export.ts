@@ -1,4 +1,4 @@
-import { mkdtemp, writeFile, mkdir, stat } from "node:fs/promises";
+import { mkdtemp, writeFile, mkdir, stat, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { existsSync } from "node:fs";
@@ -14,10 +14,10 @@ export type ExportClip = {
   kind: "image" | "video";
   assetId: string;
   duration: number; // image：显示时长；video：截取时长
+  trimStart?: number; // video：源视频裁剪起点（秒）
   subtitle?: string;
-  voiceAssetId?: string; // 对白轨 A1
-  sfxAssetId?: string; // 音效轨 A3
-  transition?: "none" | "fade" | "black"; // 到下一镜的转场（简化为淡入/淡出）
+  transition?: "none" | "fade" | "black" | "crossfade"; // 到下一镜的转场
+  transitionDuration?: number; // crossfade 重叠时长（秒）
 };
 
 export type ExportBgm = {
@@ -28,12 +28,23 @@ export type ExportBgm = {
   fadeOut?: number;
 };
 
+// 独立音频片段（对白 A1 / 音效 A2），带时间轴定位。
+export type ExportAudioClip = {
+  assetId: string;
+  startTime: number; // 秒
+  duration: number; // 秒
+  sourceStart?: number; // 源音频裁剪起点（秒）
+};
+
 export type ExportPayload = {
   title?: string;
   width?: number;
   height?: number;
   clips: ExportClip[];
+  voice?: ExportAudioClip[]; // 对白轨 A1
+  sfx?: ExportAudioClip[]; // 音效轨 A2
   bgm?: ExportBgm[];
+  burnSubtitle?: boolean; // 是否烧录字幕（默认 true；false = 去掉字幕，字幕数据仍打包进 zip）
 };
 
 function fmtSrtTime(seconds: number): string {
@@ -46,11 +57,30 @@ function fmtSrtTime(seconds: number): string {
   return `${pad(h)}:${pad(m)}:${pad(s)},${pad(milli, 3)}`;
 }
 
-export function buildSrt(clips: ExportClip[]): string {
+// 计算相邻片段之间的 crossfade 重叠时长（非 crossfade 为 0）。返回长度为 N-1 的数组。
+function crossfadeDurations(clips: ExportClip[]): number[] {
+  const overlaps: number[] = [];
+  for (let i = 0; i < clips.length - 1; i++) {
+    const trans = clips[i].transition;
+    if (trans === "crossfade") {
+      const d = Math.min(
+        clips[i].transitionDuration ?? 0.5,
+        Math.max(1, clips[i].duration),
+        Math.max(1, clips[i + 1].duration),
+      );
+      overlaps.push(Math.max(0.001, d));
+    } else {
+      overlaps.push(0);
+    }
+  }
+  return overlaps;
+}
+
+export function buildSrt(clips: ExportClip[], overlaps?: number[]): string {
   let t = 0;
   let seq = 0;
   const parts: string[] = [];
-  clips.forEach((c) => {
+  clips.forEach((c, i) => {
     const dur = Math.max(1, c.duration);
     const lines = (c.subtitle ?? "")
       .split("\n")
@@ -68,7 +98,7 @@ export function buildSrt(clips: ExportClip[]): string {
         lt += lineDur;
       }
     }
-    t += dur;
+    t += dur - (overlaps?.[i] ?? 0);
   });
   return parts.join("\n");
 }
@@ -82,27 +112,41 @@ function pickFont(): string | null {
   return candidates.find((f) => existsSync(f)) ?? null;
 }
 
-type AudioIn = { inputIdx: number; startMs: number; volume: number; fadeIn?: number; fadeOut?: number };
+// ffmpeg filter 参数中的路径转义：反斜杠转正斜杠、冒号转义，供 subtitles/drawtext 使用
+function escapeFilterPath(p: string): string {
+  return p.replace(/\\/g, "/").replace(/:/g, "\\:");
+}
+
+type AudioIn = {
+  inputIdx: number;
+  startMs: number;
+  volume: number;
+  fadeIn?: number;
+  fadeOut?: number;
+  durationSec?: number; // 片段时长（对白/音效按此裁剪）
+  sourceStartSec?: number; // 源音频裁剪起点
+};
 
 function buildFilterGraph(
   clipVideoIdx: number[], // 每个 clip 对应的视频输入下标
   clips: ExportClip[],
-  voiceIdx: (number | undefined)[],
-  sfxIdx: (number | undefined)[],
+  voice: { inputIdx: number; startTime: number; duration: number; sourceStart: number }[],
+  sfx: { inputIdx: number; startTime: number; duration: number; sourceStart: number }[],
   bgmIdx: { inputIdx: number; bgm: ExportBgm }[],
   srtFile: string,
+  burnSubtitle: boolean,
   width: number,
   height: number,
-  title: string,
 ): { filters: string[]; hasAudio: boolean } {
-  const total = clips.reduce((s, c) => s + Math.max(1, c.duration), 0);
+  const overlaps = crossfadeDurations(clips);
+  const total =
+    clips.reduce((s, c) => s + Math.max(1, c.duration), 0) - overlaps.reduce((a, b) => a + b, 0);
+  const durOf = (c: ExportClip) => Math.max(1, c.duration);
   const filters: string[] = [];
 
-  // 视频分支
-  const vid: string[] = [];
-  let cursor = 0;
+  // 视频分支：逐段归一化，再按顺序 concat / xfade 拼接
   clips.forEach((c, i) => {
-    const dur = Math.max(1, c.duration);
+    const dur = durOf(c);
     const label = `[${clipVideoIdx[i]}:v]`;
     const parts = [
       `scale=${width}:${height}:force_original_aspect_ratio=decrease`,
@@ -112,37 +156,96 @@ function buildFilterGraph(
       "format=yuv420p",
     ];
     if (c.kind === "video") {
-      parts.push(`trim=duration=${dur}`, "setpts=PTS-STARTPTS");
+      const start = c.trimStart ?? 0;
+      // 补齐到声明时长：源不足时克隆末帧，保证字幕/音频按 dur 对齐不漂移
+      parts.push(
+        `trim=start=${start}:duration=${dur}`,
+        "setpts=PTS-STARTPTS",
+        `tpad=stop_mode=clone:stop_duration=${dur}`,
+        `trim=start=0:duration=${dur}`,
+      );
     }
+    // fade/black：仍为片段自身的淡入/淡出到黑；crossfade 由下方 xfade 处理，不再叠加 per-clip fade
     if (c.transition === "fade" || c.transition === "black") {
       parts.push(`fade=t=in:st=0:d=0.3`, `fade=t=out:st=${Math.max(0, dur - 0.3).toFixed(2)}:d=0.3`);
     }
     filters.push(`${label}${parts.join(",")}[fv${i}]`);
-    vid.push(`[fv${i}]`);
-    cursor += dur;
   });
-  filters.push(`${vid.join("")}concat=n=${clips.length}:v=1:a=0[cc]`);
-  filters.push(`[cc]subtitles=${srtFile}[ss]`);
+
+  let vStream = `[fv0]`;
+  let accDuration = durOf(clips[0]);
+  for (let i = 1; i < clips.length; i++) {
+    const d = overlaps[i - 1];
+    if (d > 0) {
+      const offset = Math.max(0, accDuration - d);
+      filters.push(
+        `${vStream}[fv${i}]xfade=transition=fade:duration=${d.toFixed(2)}:offset=${offset.toFixed(2)}[x${i}]`,
+      );
+      vStream = `[x${i}]`;
+      accDuration = accDuration + durOf(clips[i]) - d;
+    } else {
+      filters.push(`${vStream}[fv${i}]concat=n=2:v=1:a=0[x${i}]`);
+      vStream = `[x${i}]`;
+      accDuration = accDuration + durOf(clips[i]);
+    }
+  }
+  let vAfter = vStream;
+  if (burnSubtitle) {
+    filters.push(`${vAfter}subtitles='${escapeFilterPath(srtFile)}'[ss]`);
+    vAfter = "[ss]";
+  }
 
   const font = pickFont();
   if (font) {
     const f = font.replace(/:/g, "\\:");
     filters.push(
-      `[ss]drawtext=fontfile='${f}':text='AI Generated':fontcolor=white:fontsize=22:box=1:boxcolor=black@0.5:x=w-tw-24:y=h-th-24[outv]`,
+      `${vAfter}drawtext=fontfile='${f}':text='AI Generated':fontcolor=white:fontsize=22:box=1:boxcolor=black@0.5:x=w-tw-24:y=h-th-24[outv]`,
     );
   } else {
-    filters.push(`[ss]null[outv]`);
+    filters.push(`${vAfter}null[outv]`);
   }
 
   // 音频分支
+  // crossfade 会让后续片段提前（压缩时间线），需按片段前的累计重叠左移对白/音效起点。
+  const cumOverlap: number[] = [];
+  {
+    let acc = 0;
+    for (let i = 0; i < clips.length; i++) {
+      cumOverlap.push(acc);
+      if (i < overlaps.length) acc += overlaps[i];
+    }
+  }
+  const adjustStart = (st: number): number => {
+    let clipIdx = clips.length - 1;
+    let oldStart = 0;
+    for (let i = 0; i < clips.length; i++) {
+      const d = durOf(clips[i]);
+      if (st < oldStart + d) {
+        clipIdx = i;
+        break;
+      }
+      oldStart += d;
+    }
+    return st - (cumOverlap[clipIdx] ?? 0);
+  };
+
   const audios: AudioIn[] = [];
-  let t = 0;
-  clips.forEach((c, i) => {
-    const startMs = Math.round(t * 1000);
-    if (voiceIdx[i] !== undefined) audios.push({ inputIdx: voiceIdx[i]!, startMs, volume: 1 });
-    if (sfxIdx[i] !== undefined) audios.push({ inputIdx: sfxIdx[i]!, startMs, volume: 1 });
-    t += Math.max(1, c.duration);
-  });
+  for (const v of voice)
+    audios.push({
+      inputIdx: v.inputIdx,
+      startMs: Math.round(adjustStart(v.startTime) * 1000),
+      volume: 1,
+      durationSec: v.duration,
+      sourceStartSec: v.sourceStart,
+    });
+  for (const s of sfx)
+    audios.push({
+      inputIdx: s.inputIdx,
+      startMs: Math.round(adjustStart(s.startTime) * 1000),
+      volume: 1,
+      durationSec: s.duration,
+      sourceStartSec: s.sourceStart,
+    });
   for (const b of bgmIdx) {
     audios.push({
       inputIdx: b.inputIdx,
@@ -155,11 +258,18 @@ function buildFilterGraph(
 
   const aLabels: string[] = [];
   audios.forEach((a, k) => {
-    const chain = [
+    const chain: string[] = [];
+    if (a.durationSec != null) {
+      chain.push(
+        `atrim=start=${(a.sourceStartSec ?? 0).toFixed(2)}:duration=${a.durationSec.toFixed(2)}`,
+        "asetpts=PTS-STARTPTS",
+      );
+    }
+    chain.push(
       `aformat=sample_rates=44100:channel_layouts=stereo`,
       `adelay=delays=${a.startMs}:all=1`,
       `volume=${a.volume}`,
-    ];
+    );
     if (a.fadeIn) chain.push(`afade=t=in:st=0:d=${a.fadeIn}`);
     if (a.fadeOut) chain.push(`afade=t=out:st=${Math.max(0, total - (a.fadeOut ?? 0)).toFixed(2)}:d=${a.fadeOut}`);
     chain.push(`atrim=0:${total.toFixed(2)}`);
@@ -176,8 +286,17 @@ function buildFilterGraph(
 }
 
 export async function processExportJob(jobId: string): Promise<void> {
+  // 原子认领：仅 QUEUED → RUNNING，避免多 worker 重复处理，且运行中不可再被取消回写
+  const claimed = await db.job.updateMany({
+    where: { id: jobId, status: "QUEUED" },
+    data: { status: "RUNNING", claimedAt: new Date(), progress: 10 },
+  });
+  if (claimed.count === 0) return;
+
   const job = await db.job.findUnique({ where: { id: jobId } });
   if (!job) return;
+  let dir: string | undefined;
+  let outRel: string | undefined;
   try {
     const payload = JSON.parse(job.payload) as ExportPayload;
     const clips = payload.clips ?? [];
@@ -187,11 +306,9 @@ export async function processExportJob(jobId: string): Promise<void> {
     const height = payload.height ?? 720;
     const title = payload.title ?? "AnimeAI";
 
-    // 组装 ffmpeg 输入：先视频（每镜），再音频（对白/音效/BGM）
+    // 组装 ffmpeg 输入：先视频（每镜），再对白/音效（A1/A2），最后 BGM（A3）
     const args: string[] = [];
     const clipVideoIdx: number[] = [];
-    const voiceIdx: (number | undefined)[] = [];
-    const sfxIdx: (number | undefined)[] = [];
     let inputIdx = 0;
 
     for (const c of clips) {
@@ -205,17 +322,20 @@ export async function processExportJob(jobId: string): Promise<void> {
         args.push("-i", absPath(asset.path));
       }
       clipVideoIdx.push(inputIdx++);
-
-      const addAudio = async (assetId: string | undefined): Promise<number | undefined> => {
-        if (!assetId) return undefined;
-        const a = await db.asset.findFirst({ where: { id: assetId, userId: job.userId } });
-        if (!a) return undefined;
-        args.push("-i", absPath(a.path));
-        return inputIdx++;
-      };
-      voiceIdx.push(await addAudio(c.voiceAssetId));
-      sfxIdx.push(await addAudio(c.sfxAssetId));
     }
+
+    const addAudioClips = async (list: ExportAudioClip[] | undefined) => {
+      const out: { inputIdx: number; startTime: number; duration: number; sourceStart: number }[] = [];
+      for (const v of list ?? []) {
+        const a = await db.asset.findFirst({ where: { id: v.assetId, userId: job.userId } });
+        if (!a) continue;
+        args.push("-i", absPath(a.path));
+        out.push({ inputIdx: inputIdx++, startTime: v.startTime, duration: v.duration, sourceStart: v.sourceStart ?? 0 });
+      }
+      return out;
+    };
+    const voice = await addAudioClips(payload.voice);
+    const sfx = await addAudioClips(payload.sfx);
 
     const bgmIdx: { inputIdx: number; bgm: ExportBgm }[] = [];
     for (const b of payload.bgm ?? []) {
@@ -226,24 +346,25 @@ export async function processExportJob(jobId: string): Promise<void> {
       bgmIdx.push({ inputIdx: inputIdx++, bgm: b });
     }
 
-    const dir = await mkdtemp(path.join(tmpdir(), "anime-export-"));
-    const srt = buildSrt(clips);
-    const srtFile = "subs.srt";
-    await writeFile(path.join(dir, srtFile), srt, "utf8");
+    dir = await mkdtemp(path.join(tmpdir(), "anime-export-"));
+    const overlaps = crossfadeDurations(clips);
+    const srt = buildSrt(clips, overlaps);
+    const srtFile = path.join(dir, "subs.srt");
+    await writeFile(srtFile, srt, "utf8");
 
     const { filters, hasAudio } = buildFilterGraph(
       clipVideoIdx,
       clips,
-      voiceIdx,
-      sfxIdx,
+      voice,
+      sfx,
       bgmIdx,
       srtFile,
+      payload.burnSubtitle !== false,
       width,
       height,
-      title,
     );
 
-    const outRel = newStoragePath(job.userId, "mp4");
+    outRel = newStoragePath(job.userId, "mp4");
     const outAbs = absPath(outRel);
     await mkdir(path.dirname(outAbs), { recursive: true });
 
@@ -258,6 +379,13 @@ export async function processExportJob(jobId: string): Promise<void> {
     args.push("-y", outAbs);
 
     await runFfmpeg(args, { cwd: dir });
+
+    // 运行期间被取消：不再生成资产 / 回写成功
+    const cur = await db.job.findUnique({ where: { id: jobId }, select: { status: true } });
+    if (cur?.status === "CANCELLED") {
+      if (outRel) await rm(absPath(outRel), { force: true }).catch(() => {});
+      return;
+    }
 
     const size = (await stat(outAbs)).size;
     const asset = await db.asset.create({
@@ -303,9 +431,12 @@ export async function processExportJob(jobId: string): Promise<void> {
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : "导出失败";
+    if (outRel) await rm(absPath(outRel), { force: true }).catch(() => {});
     await db.job.update({
       where: { id: jobId },
       data: { status: "FAILED", error: msg },
     });
+  } finally {
+    if (dir) await rm(dir, { recursive: true, force: true }).catch(() => {});
   }
 }

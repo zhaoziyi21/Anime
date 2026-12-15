@@ -1,4 +1,4 @@
-export type JobType = "TEXT" | "IMAGE" | "VIDEO" | "AUDIO";
+export type JobType = "TEXT" | "IMAGE" | "VIDEO" | "AUDIO" | "VISION";
 
 export type TextResult = {
   kind: "text";
@@ -58,4 +58,11 @@ export type AudioPayload = {
   voiceId?: string; // 音色复刻源
 };
 
-export type Payload = TextPayload | ImagePayload | VideoPayload | AudioPayload;
+// 图反推提示词（图生文）：视觉模型看图 → 输出提示词
+export type VisionPayload = {
+  prompt: string; // 反推指令
+  imageUrl: string; // 待理解的图片
+  maxTokens?: number;
+};
+
+export type Payload = TextPayload | ImagePayload | VideoPayload | AudioPayload | VisionPayload;

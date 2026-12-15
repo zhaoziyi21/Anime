@@ -34,6 +34,9 @@ export function estimateCostCents(modelId: string, type: JobType, payload: Paylo
       const chars = (p.text || p.prompt || "").length || 100;
       return Math.max(1, Math.ceil((model.pricing.audio?.perKCharCents ?? 0) * (chars / 1000)));
     }
+    case "VISION": {
+      return model.pricing.vision?.perImageCents ?? 1;
+    }
   }
 }
 
@@ -56,6 +59,8 @@ export function costFromUsage(
       return Math.ceil((model.pricing.video?.perSecondCents ?? 0) * (usage.seconds || 0));
     case "AUDIO":
       return Math.ceil((model.pricing.audio?.perKCharCents ?? 0) * ((usage.chars || 0) / 1000));
+    case "VISION":
+      return (model.pricing.vision?.perImageCents ?? 0) * (usage.images || 1);
   }
 }
 

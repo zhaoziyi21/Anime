@@ -51,6 +51,7 @@ export function ScriptNodePanel({
   onDelete: () => void;
 }) {
   const [script, setScript] = useState<string>((node.data.scriptText as string) ?? "");
+  const [label, setLabel] = useState<string>((node.data.label as string) ?? "");
   const [shots, setShots] = useState<Shot[]>((node.data.shots as Shot[]) ?? []);
   const shotsRef = useRef<Shot[]>(shots);
   const [scriptModelId, setScriptModelId] = useState<string>((node.data.scriptModelId as string) ?? "");
@@ -70,6 +71,7 @@ export function ScriptNodePanel({
   const [error, setError] = useState("");
   const [genProgress, setGenProgress] = useState<string>("");
   const [exporting, setExporting] = useState(false);
+  const [noSubtitle, setNoSubtitle] = useState(false);
   const [exportAssetId, setExportAssetId] = useState<string | null>(null);
   const [zipAssetId, setZipAssetId] = useState<string | null>(null);
   const [exportError, setExportError] = useState("");
@@ -302,6 +304,10 @@ export function ScriptNodePanel({
       setError("请先选择图片模型");
       return;
     }
+    if (!videoModelId) {
+      setError("请先选择视频模型：一键成片需要逐镜图生视频，未选视频模型只会得到图片幻灯片");
+      return;
+    }
     setError("");
     for (let i = 0; i < shots.length; i++) {
       setGenProgress(`第 ${i + 1}/${shots.length} 镜：生图`);
@@ -311,14 +317,12 @@ export function ScriptNodePanel({
         setError(e instanceof Error ? e.message : "生图失败");
         break;
       }
-      if (videoModelId) {
-        setGenProgress(`第 ${i + 1}/${shots.length} 镜：图生视频`);
-        try {
-          await generateShotVideo(i);
-        } catch (e) {
-          setError(e instanceof Error ? e.message : "图生视频失败");
-          break;
-        }
+      setGenProgress(`第 ${i + 1}/${shots.length} 镜：图生视频`);
+      try {
+        await generateShotVideo(i);
+      } catch (e) {
+        setError(e instanceof Error ? e.message : "图生视频失败");
+        break;
       }
       if (audioModelId) {
         setGenProgress(`第 ${i + 1}/${shots.length} 镜：配音`);
@@ -333,9 +337,15 @@ export function ScriptNodePanel({
   }
 
   async function exportVideo() {
-    const ready = shots.filter((s) => s.imageAssetId || s.videoAssetId);
-    if (!ready.length) {
-      setExportError("请先生成镜头画面");
+    if (!shots.length) {
+      setExportError("请先生成分镜");
+      return;
+    }
+    const missing = shots.filter((s) => !s.videoAssetId);
+    if (missing.length) {
+      setExportError(
+        `第 ${missing.map((s) => s.index).join("、")} 镜未生成视频，请先选择视频模型并「图生视频」后再导出`,
+      );
       return;
     }
     setExporting(true);
@@ -343,19 +353,30 @@ export function ScriptNodePanel({
     setExportAssetId(null);
     setZipAssetId(null);
     try {
-      const clips = ready.map((s) => ({
-        kind: s.videoAssetId ? "video" : "image",
-        assetId: s.videoAssetId ?? s.imageAssetId,
-        duration: s.duration,
+      const clips = shots.map((s) => ({
+        kind: "video" as const,
+        assetId: s.videoAssetId as string,
+        duration: Math.min(s.duration, 10),
         subtitle: s.lines.map((l) => l.text).join("\n"),
-        voiceAssetId: s.audioAssetId ?? undefined,
       }));
+      // 对白按镜次累计起点，映射为独立 A1 对白轨
+      let t = 0;
+      const voice = shots
+        .map((s) => {
+          const dur = Math.min(s.duration, 10);
+          const start = t;
+          t += dur;
+          return s.audioAssetId ? { assetId: s.audioAssetId, startTime: start, duration: dur } : null;
+        })
+        .filter((x): x is { assetId: string; startTime: number; duration: number } => !!x);
       const res = await fetch("/api/export", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           title: (node.data.label as string) || "成片",
           clips,
+          voice,
+          burnSubtitle: !noSubtitle,
         }),
       });
       const d = await res.json();
@@ -375,7 +396,18 @@ export function ScriptNodePanel({
   return (
     <div className="absolute inset-x-0 bottom-0 z-10 flex max-h-[72vh] flex-col border-t border-ink-200 bg-white shadow-soft">
       <div className="flex items-center justify-between border-b border-ink-200 px-4 py-2">
-        <span className="text-sm font-medium text-ink-800">脚本节点 · 分镜表 · 一键成片</span>
+        <div className="flex items-center gap-2">
+          <input
+            value={label}
+            onChange={(e) => {
+              setLabel(e.target.value);
+              onChange({ label: e.target.value });
+            }}
+            placeholder="节点名称"
+            className="w-40 rounded-md border border-ink-200 bg-ink-50 px-2 py-1 text-sm font-medium text-ink-800 outline-none focus:border-brand"
+          />
+          <span className="text-xs text-ink-400">脚本节点 · 分镜表 · 一键成片</span>
+        </div>
         <div className="flex items-center gap-1">
           <button
             onClick={onDelete}
@@ -451,6 +483,10 @@ export function ScriptNodePanel({
               >
                 <Play className="h-3.5 w-3.5" /> 一键生成全部
               </button>
+              <label className="flex items-center gap-1 text-xs text-ink-500">
+                <input type="checkbox" checked={noSubtitle} onChange={(e) => setNoSubtitle(e.target.checked)} />
+                去掉字幕
+              </label>
               <button
                 onClick={exportVideo}
                 disabled={exporting}

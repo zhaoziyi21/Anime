@@ -19,7 +19,29 @@ export async function processJob(jobId: string): Promise<boolean> {
   const job = await db.job.findUnique({ where: { id: jobId } });
   if (!job) return false;
 
+  // 运行中持续推进进度条（异步视频/长任务等待厂商结果期间不再停留在固定值）
+  let progressTimer: ReturnType<typeof setInterval> | null = null;
   try {
+    progressTimer = setInterval(() => {
+      void (async () => {
+        try {
+          const cur = await db.job.findUnique({
+            where: { id: jobId },
+            select: { progress: true, status: true },
+          });
+          if (!cur || cur.status !== JobStatus.RUNNING) return;
+          if (cur.progress < 79) {
+            await db.job.update({
+              where: { id: jobId },
+              data: { progress: Math.min(79, cur.progress + 3) },
+            });
+          }
+        } catch {
+          // 忽略进度更新失败，不影响主流程
+        }
+      })();
+    }, 1500);
+
     const payload = JSON.parse(job.payload) as Payload;
     const result = await runProvider(job.modelId, job.type as JobType, payload);
     await db.job.update({ where: { id: jobId }, data: { progress: 80 } });
@@ -93,5 +115,7 @@ export async function processJob(jobId: string): Promise<boolean> {
       await unfreezeBalance(job.userId, job.id, job.costCents).catch(() => {});
     }
     return true;
+  } finally {
+    if (progressTimer) clearInterval(progressTimer);
   }
 }

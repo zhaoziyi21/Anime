@@ -33,6 +33,7 @@ const updateSchema = z.object({
   isPublic: z.boolean().optional(),
   status: z.enum(["published", "unpublished"]).optional(),
   coverAssetId: z.string().nullable().optional(),
+  mp4AssetId: z.string().nullable().optional(),
 });
 
 export async function PATCH(

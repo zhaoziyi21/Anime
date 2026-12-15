@@ -51,7 +51,11 @@ export async function qwenImage(
       },
       body: JSON.stringify({
         model: apiModel,
-        input: { prompt: p.prompt },
+        input: {
+          prompt: p.prompt,
+          // 图生图 / 参考图：qwen-image 通过 input.images 传入参考图 URL 数组
+          ...(p.refImageUrls?.length ? { images: p.refImageUrls } : {}),
+        },
         parameters: { size: `${p.width}*${p.height}`, n: Math.max(1, p.count || 1) },
       }),
     },

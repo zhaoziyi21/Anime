@@ -9,7 +9,10 @@ export async function GET() {
   const works = await db.work.findMany({
     where: { userId: user.id },
     orderBy: { createdAt: "desc" },
-    include: { _count: { select: { favorites: true } } },
+    include: {
+      user: { select: { account: true } },
+      _count: { select: { favorites: true } },
+    },
   });
   return NextResponse.json({ works });
 }

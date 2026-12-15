@@ -15,6 +15,7 @@ const edgeSchema = z.object({
   id: z.string().min(1),
   source: z.string().min(1),
   target: z.string().min(1),
+  data: z.record(z.string(), z.unknown()).optional().default({}),
 });
 
 const stateSchema = z.object({
@@ -76,6 +77,7 @@ export async function PUT(
         canvasId: id,
         source: e.source,
         target: e.target,
+        data: JSON.stringify(e.data ?? {}),
       })),
     });
   }

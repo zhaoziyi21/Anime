@@ -54,6 +54,8 @@ export async function volcengineImage(
         size: `${p.width}x${p.height}`,
         response_format: "url",
         watermark: false,
+        // 图生图 / 参考图：Seedream 通过 image 传入参考图 URL 数组
+        ...(p.refImageUrls?.length ? { image: p.refImageUrls } : {}),
       }),
     },
   );

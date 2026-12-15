@@ -19,7 +19,7 @@ const referencesSchema = z
   .optional();
 
 const schema = z.object({
-  type: z.enum(["TEXT", "IMAGE", "VIDEO", "AUDIO"]),
+  type: z.enum(["TEXT", "IMAGE", "VIDEO", "AUDIO", "VISION"]),
   modelId: z.string().min(1),
   payload: z.record(z.string(), z.unknown()),
   nodeId: z.string().optional(),
@@ -32,6 +32,7 @@ const CAPABILITY_OF: Record<JobType, string> = {
   IMAGE: "image",
   VIDEO: "video",
   AUDIO: "audio",
+  VISION: "vision",
 };
 
 export async function POST(req: Request) {

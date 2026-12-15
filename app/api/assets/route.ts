@@ -12,8 +12,12 @@ export async function GET(req: Request) {
   const search = url.searchParams.get("search")?.trim() ?? "";
   const categoryId = url.searchParams.get("categoryId") ?? "";
   const kind = url.searchParams.get("kind") ?? "";
+  const includeHidden = url.searchParams.get("includeHidden") === "1";
 
-  const where: Record<string, unknown> = { userId: user.id, hidden: false };
+  const where: Record<string, unknown> = {
+    userId: user.id,
+    ...(includeHidden ? {} : { hidden: false }),
+  };
   if (search) where.name = { contains: search };
   if (kind) where.kind = kind;
   if (categoryId) where.categories = { some: { categoryId } };

@@ -47,6 +47,8 @@ export async function klingImage(
       prompt: p.prompt,
       n: Math.max(1, p.count || 1),
       aspect_ratio: `${p.width}:${p.height}`,
+      // 图生图 / 参考图：Kling Image 通过 image 传入参考图 URL 数组
+      ...(p.refImageUrls?.length ? { image: p.refImageUrls } : {}),
     }),
   });
   if (submit.code && submit.code !== 0) {

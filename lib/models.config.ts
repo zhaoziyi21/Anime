@@ -1,12 +1,13 @@
 // 模型列表与用量单价（仅服务端）。前端通过 /api/models 拉取，不接触 key。
 // 注意：以下单价为「略高于官网」的占位值，需按各平台官网逐一核对后人工维护（单位：分）。
-export type Capability = "text" | "image" | "video" | "audio";
+export type Capability = "text" | "image" | "video" | "audio" | "vision";
 
 export type ModelPricing = {
   text?: { perKTokenCents: number }; // 元/千 token → 分
   image?: { perImageCents: number }; // 元/张 → 分
   video?: { perSecondCents: number }; // 元/秒 → 分
   audio?: { perKCharCents: number }; // 元/千字符 → 分
+  vision?: { perImageCents: number }; // 元/张（图反推）→ 分
 };
 
 export type ModelDef = {
@@ -32,6 +33,7 @@ export const MODELS: ModelDef[] = [
   { id: "mock-image", name: "图片测试", vendor: "内置", capability: "image", strong: "测试", pricing: { image: { perImageCents: 2 } }, mock: true },
   { id: "mock-video", name: "视频测试", vendor: "内置", capability: "video", strong: "测试", pricing: { video: { perSecondCents: 1 } }, maxVideoSeconds: 10, mock: true },
   { id: "mock-audio", name: "音频测试", vendor: "内置", capability: "audio", strong: "测试", pricing: { audio: { perKCharCents: 1 } }, mock: true },
+  { id: "mock-vision", name: "视觉测试", vendor: "内置", capability: "vision", strong: "测试（图反推）", pricing: { vision: { perImageCents: 1 } }, mock: true },
 
   // ---- 文本 ----
   { id: "deepseek-chat", name: "deepseek-chat", vendor: "深度求索", capability: "text", strong: "通用对话", pricing: { text: { perKTokenCents: 200 } } },
@@ -85,6 +87,7 @@ export const MODELS: ModelDef[] = [
   { id: "grok-4.6", name: "grok-4.6", vendor: "AI中转", capability: "text", strong: "通用对话", pricing: { text: { perKTokenCents: 300 } }, gateway: true },
   { id: "gpt-image-2", name: "gpt-image-2", vendor: "AI中转", capability: "image", strong: "文生图", pricing: { image: { perImageCents: 60 } }, gateway: true },
   { id: "qwen-image-3.0", name: "qwen-image-3.0", vendor: "AI中转", capability: "image", strong: "文生图", pricing: { image: { perImageCents: 40 } }, gateway: true },
+  { id: "qwen3-vl-plus", name: "qwen3-vl-plus", vendor: "AI中转", capability: "vision", strong: "视觉理解/图生文", pricing: { vision: { perImageCents: 30 } }, gateway: true },
 ];
 
 export function getModel(id: string): ModelDef | undefined {

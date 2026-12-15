@@ -30,7 +30,7 @@ export function PublishDialog({
     fetch("/api/assets?kind=IMAGE")
       .then((r) => r.json())
       .then((d) => setImages(d.assets ?? []));
-    fetch("/api/assets?kind=VIDEO")
+    fetch("/api/assets?kind=VIDEO&includeHidden=1")
       .then((r) => r.json())
       .then((d) => setVideos(d.assets ?? []));
   }, []);

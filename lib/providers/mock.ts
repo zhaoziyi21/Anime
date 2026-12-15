@@ -1,8 +1,13 @@
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { runFfmpeg } from "../ffmpeg";
 import type {
   TextPayload,
   ImagePayload,
   VideoPayload,
   AudioPayload,
+  VisionPayload,
   TextResult,
   BinaryResult,
 } from "./types";
@@ -79,13 +84,42 @@ export async function mockImage(p: ImagePayload): Promise<BinaryResult> {
 
 export async function mockVideo(p: VideoPayload): Promise<BinaryResult> {
   await sleep(900);
-  const data = Buffer.from(`mock video ${p.seconds}s`, "utf8");
+  const seconds = Math.max(1, Math.min(10, Math.round(p.seconds || 5)));
+  // 生成合法样例 mp4（testsrc 动态测试图），保证无 key 时也能端到端验证拼接/播放
+  const dir = await mkdtemp(path.join(tmpdir(), "anime-mock-video-"));
+  const outPath = path.join(dir, "mock.mp4");
+  try {
+    await runFfmpeg([
+      "-f",
+      "lavfi",
+      "-i",
+      `testsrc=size=640x360:rate=24:duration=${seconds}`,
+      "-c:v",
+      "libx264",
+      "-pix_fmt",
+      "yuv420p",
+      "-y",
+      outPath,
+    ]);
+    const data = await readFile(outPath);
+    return {
+      kind: "binary",
+      data,
+      mimeType: "video/mp4",
+      ext: "mp4",
+      usage: { seconds },
+    };
+  } finally {
+    await rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+export async function mockVision(p: VisionPayload): Promise<TextResult> {
+  await sleep(400);
   return {
-    kind: "binary",
-    data,
-    mimeType: "video/mp4",
-    ext: "mp4",
-    usage: { seconds: p.seconds || 5 },
+    kind: "text",
+    text: "杰作，最佳画质，超高细节。画面主体：一个少女站在雪地中回望。场景构图：远景，雪夜小镇。画风：日系动漫。光影氛围：冷蓝调月夜，柔和逆光。（测试反推）",
+    usage: { promptTokens: 12, completionTokens: 48 },
   };
 }
 

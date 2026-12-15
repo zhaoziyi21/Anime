@@ -47,6 +47,8 @@ export async function minimaxImage(
         prompt: p.prompt,
         aspect_ratio: `${p.width}:${p.height}`,
         n: Math.max(1, p.count || 1),
+        // 图生图 / 参考图：image-01 通过 image 传入参考图 URL 数组
+        ...(p.refImageUrls?.length ? { image: p.refImageUrls } : {}),
       }),
     },
   );

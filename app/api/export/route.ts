@@ -7,10 +7,10 @@ const clipSchema = z.object({
   kind: z.enum(["image", "video"]),
   assetId: z.string().min(1),
   duration: z.number().min(1).max(60),
+  trimStart: z.number().min(0).max(60).optional(),
   subtitle: z.string().optional(),
-  voiceAssetId: z.string().optional(),
-  sfxAssetId: z.string().optional(),
-  transition: z.enum(["none", "fade", "black"]).optional(),
+  transition: z.enum(["none", "fade", "black", "crossfade"]).optional(),
+  transitionDuration: z.number().min(0.1).max(60).optional(),
 });
 
 const bgmSchema = z.object({
@@ -21,11 +21,20 @@ const bgmSchema = z.object({
   fadeOut: z.number().min(0).max(60).optional(),
 });
 
+const audioClipSchema = z.object({
+  assetId: z.string().min(1),
+  startTime: z.number().min(0),
+  duration: z.number().min(0.1).max(600),
+  sourceStart: z.number().min(0).optional(),
+});
+
 const schema = z.object({
   title: z.string().trim().max(64).optional(),
-  width: z.number().optional(),
-  height: z.number().optional(),
+  width: z.number().int().positive().max(4096).optional(),
+  height: z.number().int().positive().max(4096).optional(),
   clips: z.array(clipSchema).min(1),
+  voice: z.array(audioClipSchema).optional(),
+  sfx: z.array(audioClipSchema).optional(),
   bgm: z.array(bgmSchema).optional(),
 });
 
@@ -42,11 +51,11 @@ export async function POST(req: Request) {
   const parsed = schema.safeParse(body);
   if (!parsed.success) return jsonError("剪辑数据格式错误", 400);
 
-  const { clips, bgm } = parsed.data;
+  const { clips, voice, sfx, bgm } = parsed.data;
   const ids = [
     ...clips.map((c) => c.assetId),
-    ...clips.map((c) => c.voiceAssetId).filter((x): x is string => !!x),
-    ...clips.map((c) => c.sfxAssetId).filter((x): x is string => !!x),
+    ...(voice ?? []).map((v) => v.assetId),
+    ...(sfx ?? []).map((s) => s.assetId),
     ...(bgm ?? []).map((b) => b.assetId),
   ];
   const owned = await db.asset.findMany({

@@ -1,6 +1,6 @@
-import type { TextPayload, ImagePayload, TextResult, BinaryResult } from "./types";
+import type { TextPayload, ImagePayload, VisionPayload, TextResult, BinaryResult } from "./types";
 import { httpJson, downloadBuffer, extFromMime } from "./http";
-import { openaiText } from "./openai";
+import { openaiText, openaiVision } from "./openai";
 
 // AI 中转网关（OpenAI 兼容 /v1）。一个 key 聚合多家厂商的文本/图片模型。
 // 需要 AI_GATEWAY_API_KEY；AI_GATEWAY_BASE_URL 默认 https://api.884819.xyz/v1。
@@ -22,6 +22,16 @@ const authHeaders = () => ({ Authorization: `Bearer ${key()}` });
 // 文本：走 OpenAI 兼容 /chat/completions。
 export function gatewayText(modelId: string, p: TextPayload): Promise<TextResult> {
   return openaiText({
+    baseUrl: `${baseUrl()}/chat/completions`,
+    apiKey: key(),
+    model: modelId,
+    payload: p,
+  });
+}
+
+// 视觉（图生文）：走 OpenAI 兼容 /chat/completions（带 image_url content）。
+export function gatewayVision(modelId: string, p: VisionPayload): Promise<TextResult> {
+  return openaiVision({
     baseUrl: `${baseUrl()}/chat/completions`,
     apiKey: key(),
     model: modelId,

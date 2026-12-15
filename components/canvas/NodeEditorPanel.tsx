@@ -1,11 +1,30 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { X, Wand2, Trash2 } from "lucide-react";
-import type { CanvasRFNode } from "@/lib/canvasTypes";
+import { X, Wand2, Trash2, Maximize2 } from "lucide-react";
+import type { CanvasRFNode, CanvasRFEdge, NodeResult } from "@/lib/canvasTypes";
 import { NODE_TYPE_LABELS, type NodeType } from "@/lib/nodeTypes";
+import {
+  IMAGE_QUALITIES,
+  imageQualityPrefix,
+  renderFormatSuffix,
+  cleanFormatConflicts,
+  type ImageQuality,
+} from "@/lib/promptFormat";
+import {
+  IMG_DIMS,
+  VIDEO_DIMS,
+  pollJob,
+  runNodeGeneration,
+  resolveNodeProduct,
+  upstreamOrder,
+  nodeHasResult,
+  type UpstreamProduct,
+} from "@/lib/nodeGenerate";
+import { hiddenPromptFor, TEXT_MODES, type TextMode } from "@/lib/nodeDefaults";
+import { randomUUID } from "@/lib/uuid";
 
-type RefItem = { id: string; name: string; kind: string; type: "asset" | "card" };
+type RefItem = { id: string; name: string; kind: string; type: "asset" | "card" | "node" };
 
 type Model = {
   id: string;
@@ -26,20 +45,6 @@ const CAPABILITY_OF: Partial<Record<NodeType, string>> = {
   AUDIO: "audio",
 };
 
-const IMG_DIMS: Record<string, { width: number; height: number }> = {
-  "1:1": { width: 1024, height: 1024 },
-  "16:9": { width: 1280, height: 720 },
-  "9:16": { width: 720, height: 1280 },
-  "4:3": { width: 1024, height: 768 },
-  "3:4": { width: 768, height: 1024 },
-};
-
-const VIDEO_DIMS: Record<string, { width: number; height: number }> = {
-  "16:9": { width: 1280, height: 720 },
-  "9:16": { width: 720, height: 1280 },
-  "1:1": { width: 720, height: 720 },
-};
-
 const CAMERA_MOVES = [
   "推镜",
   "拉镜",
@@ -56,30 +61,26 @@ const CAMERA_MOVES = [
 const AUDIO_LANGS = ["中文", "英文", "日文", "韩文"];
 const SAMPLE_RATES = [8000, 16000, 24000, 48000];
 
-async function pollJob(jobId: string) {
-  for (;;) {
-    const res = await fetch(`/api/jobs/${jobId}`);
-    const d = await res.json();
-    const job = d.job;
-    if (!job) throw new Error("任务不存在");
-    if (job.status === "SUCCESS") return job;
-    if (job.status === "FAILED" || job.status === "CANCELLED") {
-      throw new Error(job.error || "生成失败");
-    }
-    await new Promise((r) => setTimeout(r, 1000));
-  }
-}
-
 export function NodeEditorPanel({
   node,
+  nodes,
+  edges,
+  position,
   onClose,
   onChange,
+  onUpdateNode,
+  onConnectRef,
   onSpawn,
   onDelete,
 }: {
   node: CanvasRFNode;
+  nodes: CanvasRFNode[];
+  edges: CanvasRFEdge[];
+  position?: { left: number; top: number };
   onClose: () => void;
   onChange: (patch: Record<string, unknown>) => void;
+  onUpdateNode: (id: string, patch: Record<string, unknown>) => void;
+  onConnectRef: (sourceId: string) => void;
   onSpawn: (type: NodeType, data: Record<string, unknown>, pos?: { x: number; y: number }) => void;
   onDelete: () => void;
 }) {
@@ -88,20 +89,34 @@ export function NodeEditorPanel({
 
   const [label, setLabel] = useState<string>((node.data.label as string) ?? "");
   const [prompt, setPrompt] = useState<string>((node.data.prompt as string) ?? "");
+  const [textMode, setTextMode] = useState<TextMode | undefined>(
+    (node.data.textMode as TextMode) ?? undefined,
+  );
   const [refs, setRefs] = useState<RefItem[]>((node.data.refs as RefItem[]) ?? []);
   const [models, setModels] = useState<Model[]>([]);
   const [modelId, setModelId] = useState<string>((node.data.modelId as string) ?? "");
   const [jobId, setJobId] = useState<string | null>(null);
   const [progress, setProgress] = useState<number | null>(null);
+  const [jobStatus, setJobStatus] = useState("");
   const [genError, setGenError] = useState("");
+  const [corrections, setCorrections] = useState<string[]>([]);
   const [queuedHint, setQueuedHint] = useState(false);
+  const [visionModelId, setVisionModelId] = useState("");
+  const [busyReverse, setBusyReverse] = useState(false);
+  const [results, setResults] = useState<NodeResult[]>((node.data.results as NodeResult[]) ?? []);
+  const [modifyBaseId, setModifyBaseId] = useState("");
   const [showMention, setShowMention] = useState(false);
   const [mentions, setMentions] = useState<RefItem[]>([]);
   const [mentionFilter, setMentionFilter] = useState("");
+  const [zoomPrompt, setZoomPrompt] = useState(false);
+  const [preview, setPreview] = useState<{ kind: string; assetId?: string; text?: string } | null>(null);
+  const [savedAssets, setSavedAssets] = useState<Record<string, boolean>>({});
+  const [saveMsg, setSaveMsg] = useState("");
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   // 高级选项
   const [imgRatio, setImgRatio] = useState("1:1");
+  const [imgQuality, setImgQuality] = useState<ImageQuality>("standard");
   const [imgCount, setImgCount] = useState(1);
   const [videoRatio, setVideoRatio] = useState("16:9");
   const [videoRes, setVideoRes] = useState<"480p" | "720p" | "1080p">("720p");
@@ -126,8 +141,51 @@ export function NodeEditorPanel({
   useEffect(() => {
     setLabel((node.data.label as string) ?? "");
     setPrompt((node.data.prompt as string) ?? "");
+    setTextMode((node.data.textMode as TextMode) ?? undefined);
     setModelId((node.data.modelId as string) ?? "");
+    setImgRatio((node.data.imgRatio as string) ?? "1:1");
+    setImgQuality((node.data.imgQuality as ImageQuality) ?? "standard");
+    setImgCount((node.data.imgCount as number) ?? 1);
+    setVideoRatio((node.data.videoRatio as string) ?? "16:9");
+    setVideoRes((node.data.videoRes as "480p" | "720p" | "1080p") ?? "720p");
+    setVideoDur((node.data.videoDur as number) ?? 5);
+    setVideoCamera((node.data.videoCamera as string) ?? "");
+    setAudioMode((node.data.audioMode as "tts" | "voice" | "music") ?? "tts");
+    setAudioLang((node.data.audioLang as string) ?? "中文");
+    setAudioRate((node.data.audioRate as number) ?? 16000);
+    setAudioFormat((node.data.audioFormat as "wav" | "mp3" | "ogg_opus") ?? "mp3");
+    setFirstFrameId((node.data.firstFrameId as string) ?? "");
+    setLastFrameId((node.data.lastFrameId as string) ?? "");
+    setResults((node.data.results as NodeResult[]) ?? []);
+    setModifyBaseId((node.data.modifyBaseId as string) ?? "");
   }, [node.id]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // 选项变更即持久化到 node.data（供自动拓扑/加载读取）；跳过首次挂载，避免用默认值覆盖已存值
+  const optsMounted = useRef(false);
+  useEffect(() => {
+    if (!optsMounted.current) {
+      optsMounted.current = true;
+      return;
+    }
+    onChange({
+      modelId,
+      imgRatio,
+      imgQuality,
+      imgCount,
+      videoRatio,
+      videoRes,
+      videoDur,
+      videoCamera,
+      audioMode,
+      audioLang,
+      audioRate,
+      audioFormat,
+      firstFrameId,
+      lastFrameId,
+      modifyBaseId,
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [modelId, imgRatio, imgQuality, imgCount, videoRatio, videoRes, videoDur, videoCamera, audioMode, audioLang, audioRate, audioFormat, firstFrameId, lastFrameId, modifyBaseId]);
 
   useEffect(() => {
     fetch("/api/models")
@@ -168,6 +226,7 @@ export function NodeEditorPanel({
   }, [capability]);
 
   const availableModels = models.filter((m) => m.capability === capability);
+  const visionModels = models.filter((m) => m.capability === "vision");
   const selectedModel = availableModels.find((m) => m.id === modelId);
   const allowedVideoResolutions: string[] = selectedModel?.videoResolutions ?? [
     "480p",
@@ -200,14 +259,84 @@ export function NodeEditorPanel({
       setGenError("请先选择模型");
       return;
     }
+    if (capability === "text" && !textMode) {
+      setGenError("请先选择生成模式");
+      return;
+    }
     setGenError("");
     setProgress(0);
+
+    // 自动拓扑：按拓扑序先生成未生成的上游节点，失败则整链中断
+    let incoming: UpstreamProduct[] = [];
+    try {
+      const ups = upstreamOrder(node.id, nodes, edges);
+      for (const up of ups) {
+        if (!["TEXT", "IMAGE", "VIDEO", "AUDIO"].includes(up.data.type)) continue;
+        let product = resolveNodeProduct(up);
+        if (!nodeHasResult(up)) {
+          const r = await runNodeGeneration(up);
+          onUpdateNode(up.id, {
+            ...(r.assetId ? { resultAssetId: r.assetId } : {}),
+            ...(r.text ? { resultText: r.text } : {}),
+            activeJobId: null,
+          });
+          product = { kind: product.kind, ...r };
+        }
+        const inEdge = edges.find((e) => e.target === node.id && e.source === up.id);
+        const port = inEdge?.data?.targetPort ?? inEdge?.targetHandle ?? "prompt";
+        incoming.push({ port, kind: product.kind, text: product.text, assetId: product.assetId });
+      }
+    } catch (e) {
+      setGenError(`上游生成失败，已中断：${e instanceof Error ? e.message : "未知错误"}`);
+      setProgress(null);
+      return;
+    }
+
+    const upstreamText = incoming.filter((i) => i.kind === "text" && i.text).map((i) => i.text as string);
+    const upstreamRefImages = incoming
+      .filter((i) => i.port === "ref" && i.assetId)
+      .map((i) => `${window.location.origin}/api/files/${i.assetId!}`);
+    const allRefImages = modifyBaseId
+      ? [...upstreamRefImages, `${window.location.origin}/api/files/${modifyBaseId}`]
+      : upstreamRefImages;
+    if (modifyBaseId) setModifyBaseId("");
+    const upstreamFirstFrame = incoming.find((i) => i.port === "firstFrame" && i.assetId)?.assetId;
+    const upstreamLastFrame = incoming.find((i) => i.port === "lastFrame" && i.assetId)?.assetId;
+    const upstreamVoice = incoming.find((i) => i.port === "voice" && i.assetId)?.assetId;
+
+    // 选项唯一权威：清洗提示词中与选项冲突的格式关键词，并注入格式参数
+    // 隐藏默认提示词（系统指令）作为前缀/指令拼入（需求 3）。
+    const hidden = hiddenPromptFor(type, textMode);
+    const corrs: string[] = [];
+    let finalPrompt = prompt;
+    let audioText = prompt; // 音频：待朗读 / 生成正文（不含默认词）
+    if (capability === "video") {
+      const o = { ratio: videoRatio, seconds: videoDur, resolution: videoRes, camera: videoCamera || undefined };
+      const r = cleanFormatConflicts(prompt, type, o);
+      finalPrompt = hidden + r.prompt + (upstreamText.length ? `\n${upstreamText.join("\n")}` : "") + renderFormatSuffix(type, o);
+      corrs.push(...r.corrections);
+    } else if (capability === "image") {
+      const o = { ratio: imgRatio, imageQuality: imgQuality };
+      const r = cleanFormatConflicts(prompt, type, o);
+      finalPrompt = hidden + imageQualityPrefix(imgQuality) + r.prompt + (upstreamText.length ? `\n${upstreamText.join("\n")}` : "") + renderFormatSuffix(type, o);
+      corrs.push(...r.corrections);
+    } else if (capability === "audio") {
+      audioText = prompt + (upstreamText.length ? `\n${upstreamText.join("\n")}` : "");
+      finalPrompt = hidden + audioText;
+    } else {
+      // 文本：默认词 + 用户描述（不加引导词），再拼上游文本
+      finalPrompt = hidden ? hidden + (prompt ? `\n\n${prompt}` : "") : prompt || "";
+      if (upstreamText.length) {
+        finalPrompt = finalPrompt ? `${finalPrompt}\n${upstreamText.join("\n")}` : upstreamText.join("\n");
+      }
+    }
+    setCorrections(corrs);
 
     const bindings =
       capability === "image" || capability === "video"
         ? { roleCardIds: bindRole, sceneCardIds: bindScene, itemCardIds: bindItem, styleCardId: bindStyle || undefined }
         : undefined;
-    const references = refs.map((r) => ({ id: r.id, kind: r.type }));
+    const references = refs.filter((r) => r.type !== "node").map((r) => ({ id: r.id, kind: r.type }));
 
     // 图片生成数量 > 1：逐个生成并自动新建节点排版
     if (capability === "image" && imgCount > 1) {
@@ -221,7 +350,13 @@ export function NodeEditorPanel({
             body: JSON.stringify({
               type,
               modelId,
-              payload: { prompt, count: 1, width: d.width, height: d.height },
+              payload: {
+                prompt: finalPrompt,
+                count: 1,
+                width: d.width,
+                height: d.height,
+                ...(allRefImages.length ? { refImageUrls: allRefImages } : {}),
+              },
               ...(bindings ? { bindings } : {}),
               ...(references.length ? { references } : {}),
             }),
@@ -232,11 +367,12 @@ export function NodeEditorPanel({
           const job = await pollJob(dd.job.id);
           const assetId = job.result?.assetId;
           if (i === 0) {
-            onChange({ modelId, resultAssetId: assetId });
+            onChange({ modelId });
+            appendResult({ assetId });
           } else {
             onSpawn(
               "IMAGE",
-              { type: "IMAGE", label: NODE_TYPE_LABELS["IMAGE"], resultAssetId: assetId },
+              { type: "IMAGE", resultAssetId: assetId },
               {
                 x: node.position.x + (i % 3) * 220,
                 y: node.position.y + Math.floor(i / 3) * 180,
@@ -255,32 +391,47 @@ export function NodeEditorPanel({
 
     let payload: Record<string, unknown>;
     if (capability === "text") {
-      payload = { prompt, maxTokens: 1024 };
+      payload = { prompt: finalPrompt, maxTokens: 1024 };
     } else if (capability === "image") {
       const d = IMG_DIMS[imgRatio] ?? IMG_DIMS["1:1"];
-      payload = { prompt, count: imgCount, width: d.width, height: d.height };
+      payload = {
+        prompt: finalPrompt,
+        count: imgCount,
+        width: d.width,
+        height: d.height,
+        ...(allRefImages.length ? { refImageUrls: allRefImages } : {}),
+      };
     } else if (capability === "video") {
       const d = VIDEO_DIMS[videoRatio] ?? VIDEO_DIMS["16:9"];
-      const cameraPrompt = videoCamera ? `${prompt}\n运镜：${videoCamera}` : prompt;
       payload = {
-        prompt: cameraPrompt,
+        prompt: finalPrompt,
         seconds: videoDur,
         ratio: videoRatio,
         resolution: videoRes,
         camera: videoCamera || undefined,
         width: d.width,
         height: d.height,
-        ...(firstFrameId ? { firstFrameUrl: `${window.location.origin}/api/files/${firstFrameId}` } : {}),
-        ...(lastFrameId ? { lastFrameUrl: `${window.location.origin}/api/files/${lastFrameId}` } : {}),
+        ...(upstreamRefImages.length ? { refImageUrls: upstreamRefImages } : {}),
+        ...(upstreamFirstFrame
+          ? { firstFrameUrl: `${window.location.origin}/api/files/${upstreamFirstFrame}` }
+          : firstFrameId
+            ? { firstFrameUrl: `${window.location.origin}/api/files/${firstFrameId}` }
+            : {}),
+        ...(upstreamLastFrame
+          ? { lastFrameUrl: `${window.location.origin}/api/files/${upstreamLastFrame}` }
+          : lastFrameId
+            ? { lastFrameUrl: `${window.location.origin}/api/files/${lastFrameId}` }
+            : {}),
       };
     } else {
       payload = {
-        prompt,
-        text: prompt,
+        prompt: finalPrompt,
+        text: audioText,
         mode: audioMode,
         language: audioLang,
         sampleRate: audioRate,
         format: audioFormat,
+        ...(upstreamVoice ? { voiceId: upstreamVoice } : {}),
       };
     }
 
@@ -305,6 +456,7 @@ export function NodeEditorPanel({
     onChange({ modelId, activeJobId: jid });
     setJobId(jid);
     setQueuedHint(false);
+    setJobStatus("QUEUED");
     const startedAt = Date.now();
     pollRef.current = setInterval(async () => {
       const jr = await fetch(`/api/jobs/${jid}`);
@@ -312,14 +464,14 @@ export function NodeEditorPanel({
       const job = jd.job;
       if (!job) return;
       setProgress(job.progress);
+      setJobStatus(job.status);
       // 排队超过 10 秒说明没有 worker 在消费队列，避免一直无声转圈
       if (job.status === "QUEUED" && Date.now() - startedAt > 10_000) setQueuedHint(true);
       if (job.status === "SUCCESS") {
         clearInterval(pollRef.current!);
         setProgress(null);
         setQueuedHint(false);
-        if (job.result?.assetId) onChange({ resultAssetId: job.result.assetId });
-        if (job.result?.text) onChange({ resultText: job.result.text });
+        appendResult({ assetId: job.result?.assetId, text: job.result?.text });
         onChange({ activeJobId: null });
       } else if (job.status === "FAILED" || job.status === "CANCELLED") {
         clearInterval(pollRef.current!);
@@ -329,6 +481,97 @@ export function NodeEditorPanel({
         onChange({ activeJobId: null });
       }
     }, 1000);
+  }
+
+  // 图反推提示词（图生文）：视觉模型看图 → 输出提示词，回填到输入框
+  async function reversePrompt() {
+    const imgId = (node.data.resultAssetId as string) || (node.data.assetId as string);
+    if (!imgId) {
+      setGenError("请先生成或导入图片");
+      return;
+    }
+    if (!visionModelId) {
+      setGenError("请选择视觉模型");
+      return;
+    }
+    setGenError("");
+    setBusyReverse(true);
+    try {
+      const res = await fetch("/api/generate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          type: "VISION",
+          modelId: visionModelId,
+          payload: {
+            prompt: "请详细描述这张图片的内容，并生成一段可直接用于 AI 生图的高质量提示词。只输出提示词本身，不要解释、不要寒暄。",
+            imageUrl: `${window.location.origin}/api/files/${imgId}`,
+            maxTokens: 1024,
+          },
+        }),
+      });
+      const d = await res.json();
+      if (!res.ok) throw new Error(d.error || "提交失败");
+      const job = await pollJob(d.job.id);
+      const text = (job.result?.text ?? "").replace(/\n\n（本内容由 AI 生成）\s*$/, "");
+      if (text) {
+        setPrompt(text);
+        onChange({ prompt: text, reversedPrompt: text });
+      }
+    } catch (e) {
+      setGenError(e instanceof Error ? e.message : "反推失败");
+    } finally {
+      setBusyReverse(false);
+    }
+  }
+
+  function appendResult(patch: { assetId?: string; text?: string }) {
+    if (!patch.assetId && !patch.text) return;
+    const item: NodeResult = {
+      id: randomUUID(),
+      ...(patch.assetId ? { assetId: patch.assetId } : {}),
+      ...(patch.text ? { text: patch.text } : {}),
+      createdAt: Date.now(),
+    };
+    const next = [...results, item];
+    setResults(next);
+    onChange({
+      results: next,
+      ...(patch.assetId ? { resultAssetId: patch.assetId } : {}),
+      ...(patch.text ? { resultText: patch.text } : {}),
+    });
+  }
+
+  function setCurrent(r: NodeResult) {
+    onChange({
+      resultAssetId: r.assetId ?? null,
+      resultText: r.text ?? null,
+    });
+  }
+
+  function removeResult(r: NodeResult) {
+    const next = results.filter((x) => x.id !== r.id);
+    setResults(next);
+    onChange({ results: next });
+    const isCurrent =
+      (r.assetId && r.assetId === node.data.resultAssetId) ||
+      (r.text && r.text === node.data.resultText);
+    if (isCurrent) {
+      const last = next[next.length - 1];
+      if (last) setCurrent(last);
+      else onChange({ resultAssetId: null, resultText: null });
+    }
+  }
+
+  function modifyFrom(r: NodeResult) {
+    setCurrent(r);
+    if (capability === "text" && r.text) {
+      setPrompt(r.text);
+      onChange({ prompt: r.text });
+    } else if (capability === "image" && r.assetId) {
+      // 图生图：以该结果为参考图，下次生成时作为参考
+      setModifyBaseId(r.assetId);
+    }
   }
 
   function handlePromptChange(v: string) {
@@ -361,7 +604,16 @@ export function NodeEditorPanel({
     ]);
     const assets = await assetsRes.json().catch(() => ({ assets: [] }));
     const cards = await cardsRes.json().catch(() => ({ cards: [] }));
+    const nodeMentions = nodes
+      .filter((n) => n.id !== node.id)
+      .map((n) => ({
+        id: n.id,
+        name: (n.data.label as string) || NODE_TYPE_LABELS[n.data.type],
+        kind: n.data.type,
+        type: "node" as const,
+      }));
     setMentions([
+      ...nodeMentions,
       ...(assets.assets ?? []).map((a: any) => ({ id: a.id, name: a.name, kind: a.kind, type: "asset" as const })),
       ...(cards.cards ?? []).map((c: any) => ({ id: c.id, name: c.name, kind: c.type, type: "card" as const })),
     ]);
@@ -380,17 +632,54 @@ export function NodeEditorPanel({
       setRefs(nextRefs);
       onChange({ refs: nextRefs });
     }
+    // @ 引用节点：自动连一条带类型默认口的实线
+    if (item.type === "node") onConnectRef(item.id);
   }
 
   const cost = estimate();
 
+  function openResultPreview(r: NodeResult) {
+    if (r.text != null) setPreview({ kind: "text", text: r.text });
+    else if (r.assetId) setPreview({ kind: capability ?? "image", assetId: r.assetId });
+  }
+
+  async function saveToAssets(r: NodeResult) {
+    if (!r.assetId) return;
+    try {
+      const res = await fetch(`/api/assets/${r.assetId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ hidden: false }),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(d.error || "保存失败");
+      setSavedAssets((s) => ({ ...s, [r.assetId!]: true }));
+      setSaveMsg("已保存到资产库");
+      setTimeout(() => setSaveMsg(""), 2000);
+    } catch (e) {
+      setGenError(e instanceof Error ? e.message : "保存失败");
+    }
+  }
+
   return (
-    <div className="absolute bottom-4 left-1/2 z-10 w-[600px] -translate-x-1/2 rounded-xl border border-ink-200 bg-white p-4 shadow-soft">
+    <div
+      className={`absolute z-10 w-[600px] rounded-xl border border-ink-200 bg-white p-4 shadow-soft ${
+        position ? "max-h-[calc(100vh-32px)] overflow-y-auto" : "bottom-4 left-1/2 -translate-x-1/2"
+      }`}
+      style={position ? { left: position.left, top: position.top } : undefined}
+    >
       <div className="mb-2 flex items-center justify-between">
         <span className="text-sm font-medium text-ink-800">
           {NODE_TYPE_LABELS[type]}节点
         </span>
         <div className="flex items-center gap-1">
+          <button
+            onClick={() => setZoomPrompt(true)}
+            className="rounded p-1 text-ink-400 transition hover:bg-ink-50 hover:text-brand"
+            title="放大输入框"
+          >
+            <Maximize2 className="h-4 w-4" />
+          </button>
           <button
             onClick={onDelete}
             className="rounded p-1 text-ink-400 transition hover:bg-red-50 hover:text-red-600"
@@ -414,6 +703,31 @@ export function NodeEditorPanel({
         className="mb-2 w-full rounded-lg border border-ink-200 bg-ink-50 px-3 py-2 text-sm outline-none focus:border-brand"
       />
 
+      {capability === "text" && (
+        <div className="mb-2">
+          <div className="mb-1.5 text-xs text-ink-500">选择生成模式</div>
+          <div className="flex flex-wrap gap-1.5">
+            {TEXT_MODES.map((m) => (
+              <button
+                key={m.value}
+                onClick={() => {
+                  setTextMode(m.value);
+                  onChange({ textMode: m.value });
+                }}
+                className={`rounded-full px-3 py-1 text-xs transition ${
+                  textMode === m.value
+                    ? "bg-brand text-white"
+                    : "bg-ink-100 text-ink-600 hover:bg-ink-200"
+                }`}
+              >
+                {m.label}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {!(capability === "text" && !textMode) && (
       <div className="relative">
         <textarea
           value={prompt}
@@ -443,11 +757,94 @@ export function NodeEditorPanel({
           </div>
         )}
       </div>
+      )}
+
+      {/* 结果历史（版本化） */}
+      {results.length > 0 && (
+        <div className="mt-2 rounded-lg border border-ink-200 p-2">
+          <div className="mb-1.5 text-xs font-medium text-ink-500">结果历史（{results.length}）</div>
+          <div className="max-h-52 space-y-1.5 overflow-y-auto">
+            {[...results].reverse().map((r) => {
+              const isCurrent =
+                (r.assetId && r.assetId === node.data.resultAssetId) ||
+                (r.text && r.text === node.data.resultText);
+              return (
+                <div
+                  key={r.id}
+                  className={`flex items-center gap-2 rounded-lg border p-1.5 ${
+                    isCurrent ? "border-brand bg-brand-50/40" : "border-ink-100"
+                  }`}
+                >
+                  {r.assetId ? (
+                    <button
+                      onClick={() => openResultPreview(r)}
+                      className="h-9 w-9 shrink-0 overflow-hidden rounded object-cover"
+                      title="放大查看"
+                    >
+                      {/* eslint-disable-next-line @next/next/no-img-element */}
+                      <img src={`/api/files/${r.assetId}`} alt="" className="h-9 w-9 object-cover" />
+                    </button>
+                  ) : (
+                    <button
+                      onClick={() => openResultPreview(r)}
+                      className="line-clamp-2 flex-1 text-left text-xs text-ink-600 hover:text-brand"
+                      title="放大查看"
+                    >
+                      {r.text?.slice(0, 60) || "（空）"}
+                    </button>
+                  )}
+                  <span className="shrink-0 text-[9px] text-ink-400">{new Date(r.createdAt).toLocaleTimeString()}</span>
+                  <div className="flex shrink-0 flex-col gap-0.5">
+                    {!isCurrent && (
+                      <button
+                        onClick={() => setCurrent(r)}
+                        className="rounded px-1.5 py-0.5 text-left text-[10px] text-brand-600 hover:bg-brand-50"
+                      >
+                        设为当前
+                      </button>
+                    )}
+                    {r.assetId && (savedAssets[r.assetId] ? (
+                      <span className="px-1.5 py-0.5 text-left text-[10px] text-emerald-600">已保存</span>
+                    ) : (
+                      <button
+                        onClick={() => saveToAssets(r)}
+                        className="rounded px-1.5 py-0.5 text-left text-[10px] text-emerald-600 hover:bg-emerald-50"
+                      >
+                        保存到资产
+                      </button>
+                    ))}
+                    <button
+                      onClick={() => modifyFrom(r)}
+                      className="rounded px-1.5 py-0.5 text-left text-[10px] text-ink-500 hover:bg-ink-50"
+                    >
+                      以此修改
+                    </button>
+                    <button
+                      onClick={() => removeResult(r)}
+                      className="rounded px-1.5 py-0.5 text-left text-[10px] text-red-500 hover:bg-red-50"
+                    >
+                      删除
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       {/* 文本生成结果 */}
       {capability === "text" && typeof node.data.resultText === "string" && node.data.resultText.length > 0 && (
         <div className="mt-2 rounded-lg border border-sky-100 bg-sky-50 p-2">
-          <div className="mb-1 text-xs font-medium text-sky-700">生成结果</div>
+          <div className="mb-1 flex items-center justify-between">
+            <span className="text-xs font-medium text-sky-700">生成结果</span>
+            <button
+              onClick={() => setPreview({ kind: "text", text: node.data.resultText as string })}
+              className="text-[10px] text-sky-600 hover:underline"
+            >
+              放大
+            </button>
+          </div>
           <pre className="max-h-64 overflow-y-auto whitespace-pre-wrap break-words text-xs leading-relaxed text-ink-700">
             {node.data.resultText}
           </pre>
@@ -479,6 +876,19 @@ export function NodeEditorPanel({
               {[1, 2, 4].map((n) => (
                 <option key={n} value={n}>
                   {n} 张
+                </option>
+              ))}
+            </select>
+          </Field>
+          <Field label="画质">
+            <select
+              value={imgQuality}
+              onChange={(e) => setImgQuality(e.target.value as ImageQuality)}
+              className="w-full rounded-lg border border-ink-200 bg-ink-50 px-2 py-2 text-sm outline-none"
+            >
+              {IMAGE_QUALITIES.map((q) => (
+                <option key={q.value} value={q.value}>
+                  {q.label}
                 </option>
               ))}
             </select>
@@ -625,6 +1035,34 @@ export function NodeEditorPanel({
         </div>
       )}
 
+      {capability === "image" && (node.data.resultAssetId || node.data.assetId) && (
+        <div className="mt-2 rounded-lg border border-violet-100 p-2">
+          <div className="mb-1.5 text-xs font-medium text-violet-600">图反推提示词（图生文）</div>
+          <div className="flex items-center gap-2">
+            <select
+              value={visionModelId}
+              onChange={(e) => setVisionModelId(e.target.value)}
+              className="flex-1 rounded-lg border border-ink-200 bg-ink-50 px-2 py-2 text-sm outline-none"
+            >
+              <option value="">选择视觉模型…</option>
+              {visionModels.map((m) => (
+                <option key={m.id} value={m.id}>
+                  {m.name}
+                  {m.mock ? "（测试）" : ""}
+                </option>
+              ))}
+            </select>
+            <button
+              onClick={reversePrompt}
+              disabled={busyReverse || !visionModelId}
+              className="shrink-0 rounded-lg border border-violet-200 px-3 py-2 text-sm text-violet-600 transition hover:bg-violet-50 disabled:opacity-50"
+            >
+              {busyReverse ? "反推中…" : "反推提示词"}
+            </button>
+          </div>
+        </div>
+      )}
+
       {(capability === "image" || capability === "video") && (
         <div className="mt-2 rounded-lg border border-ink-200 p-2">
           <div className="mb-1.5 text-xs font-medium text-ink-500">绑定（一致性）</div>
@@ -656,7 +1094,7 @@ export function NodeEditorPanel({
         </div>
       )}
 
-      {capability && (
+      {capability && (capability !== "text" || textMode) && (
         <div className="mt-2 flex items-center gap-2">
           <select
             value={modelId}
@@ -677,7 +1115,7 @@ export function NodeEditorPanel({
             className="flex items-center gap-1.5 rounded-lg bg-brand px-4 py-2 text-sm font-medium text-white transition hover:bg-brand-600 disabled:opacity-50"
           >
             <Wand2 className="h-4 w-4" />
-            {progress !== null ? `${progress}%` : "生成"}
+            {progress !== null ? (jobStatus === "QUEUED" ? "排队中…" : `${progress}%`) : "生成"}
           </button>
         </div>
       )}
@@ -688,12 +1126,29 @@ export function NodeEditorPanel({
         </p>
       )}
 
+      {corrections.length > 0 && (
+        <div className="mt-2 rounded-lg bg-sky-50 px-3 py-2 text-xs text-sky-700">
+          已按选项纠正：{corrections.join("；")}
+        </div>
+      )}
       {genError && (
         <div className="mt-2 rounded-lg bg-red-50 px-3 py-2 text-sm text-red-600">{genError}</div>
       )}
+      {saveMsg && (
+        <div className="mt-2 rounded-lg bg-emerald-50 px-3 py-2 text-xs text-emerald-700">{saveMsg}</div>
+      )}
       {progress !== null && (
-        <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-ink-100">
-          <div className="h-full bg-brand transition-all" style={{ width: `${progress}%` }} />
+        <div className="mt-2">
+          <div className="mb-1 flex items-center justify-between text-[11px] text-ink-400">
+            <span>{jobStatus === "QUEUED" ? "排队中…" : `生成中 ${progress}%`}</span>
+          </div>
+          <div className="h-1.5 w-full overflow-hidden rounded-full bg-ink-100">
+            {jobStatus === "QUEUED" ? (
+              <div className="h-full w-1/3 animate-pulse rounded-full bg-brand" />
+            ) : (
+              <div className="h-full bg-brand transition-all duration-300" style={{ width: `${progress}%` }} />
+            )}
+          </div>
         </div>
       )}
       {queuedHint && (
@@ -701,6 +1156,76 @@ export function NodeEditorPanel({
           任务排队超过 10 秒仍未开始处理：生成服务（worker）可能没有启动。
           请在项目目录另开一个终端运行 <code className="rounded bg-amber-100 px-1">pnpm worker</code>，
           队列里的任务会自动开始处理。
+        </div>
+      )}
+
+      {zoomPrompt && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
+          onClick={() => setZoomPrompt(false)}
+        >
+          <div
+            className="flex h-[80vh] w-full max-w-3xl flex-col rounded-2xl bg-white p-4 shadow-soft"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="mb-2 flex items-center justify-between">
+              <span className="text-sm font-medium text-ink-800">编辑提示词</span>
+              <button onClick={() => setZoomPrompt(false)} className="text-ink-400 hover:text-ink-700">
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+            <textarea
+              value={prompt}
+              onChange={(e) => handlePromptChange(e.target.value)}
+              placeholder="输入提示词，输入 @ 引用素材或卡"
+              className="flex-1 resize-none rounded-lg border border-ink-200 bg-ink-50 px-3 py-2 text-sm outline-none focus:border-brand"
+            />
+          </div>
+        </div>
+      )}
+
+      {preview && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4"
+          onClick={() => setPreview(null)}
+        >
+          <div
+            className="relative flex max-h-[90vh] max-w-[90vw] items-center justify-center"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <button
+              onClick={() => setPreview(null)}
+              className="absolute -top-10 right-0 text-white/80 hover:text-white"
+              title="关闭"
+            >
+              <X className="h-6 w-6" />
+            </button>
+            {preview.kind === "image" && preview.assetId && (
+              // eslint-disable-next-line @next/next/no-img-element
+              <img
+                src={`/api/files/${preview.assetId}`}
+                alt=""
+                className="max-h-[85vh] max-w-[85vw] rounded-lg object-contain"
+              />
+            )}
+            {preview.kind === "video" && preview.assetId && (
+              // eslint-disable-next-line jsx-a11y/media-has-caption
+              <video src={`/api/files/${preview.assetId}`} controls autoPlay className="max-h-[85vh] max-w-[85vw] rounded-lg" />
+            )}
+            {preview.kind === "audio" && preview.assetId && (
+              <div className="rounded-2xl bg-white p-6">
+                {/* eslint-disable-next-line jsx-a11y/media-has-caption */}
+                <audio src={`/api/files/${preview.assetId}`} controls autoPlay className="w-[420px]" />
+              </div>
+            )}
+            {preview.kind === "text" && (
+              <div className="max-h-[85vh] w-[560px] overflow-y-auto rounded-2xl bg-white p-6">
+                <pre className="whitespace-pre-wrap break-words text-sm leading-relaxed text-ink-700">
+                  {preview.text}
+                </pre>
+              </div>
+            )}
+          </div>
         </div>
       )}
     </div>

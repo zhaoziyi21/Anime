@@ -40,6 +40,8 @@ export async function zhipuImage(
         model: modelId,
         prompt: p.prompt,
         size: `${p.width}x${p.height}`,
+        // 图生图 / 参考图：CogView-4 通过 image 传入参考图 URL 数组
+        ...(p.refImageUrls?.length ? { image: p.refImageUrls } : {}),
       }),
     },
   );

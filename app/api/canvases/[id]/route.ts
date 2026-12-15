@@ -34,7 +34,12 @@ export async function GET(
       position: { x: n.positionX, y: n.positionY },
       data: JSON.parse(n.data),
     })),
-    edges: canvas.edges.map((e) => ({ id: e.id, source: e.source, target: e.target })),
+    edges: canvas.edges.map((e) => ({
+      id: e.id,
+      source: e.source,
+      target: e.target,
+      data: e.data ? (JSON.parse(e.data) as Record<string, unknown>) : {},
+    })),
   });
 }
 

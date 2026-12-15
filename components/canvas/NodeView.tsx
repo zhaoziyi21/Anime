@@ -1,5 +1,7 @@
 "use client";
 
+import { useState } from "react";
+import { createPortal } from "react-dom";
 import type { NodeProps } from "@xyflow/react";
 import { Handle, Position } from "@xyflow/react";
 import {
@@ -9,10 +11,14 @@ import {
   AudioLines,
   Scissors,
   ScrollText,
+  Maximize2,
   type LucideIcon,
 } from "lucide-react";
 import { NODE_TYPE_LABELS, type NodeType } from "@/lib/nodeTypes";
+import { NODE_INPUTS, NODE_OUTPUT, PORT_COLORS, OUTPUT_PORT_ID } from "@/lib/nodePorts";
+import { TEXT_MODE_LABELS } from "@/lib/nodeDefaults";
 import type { CanvasNodeData } from "@/lib/canvasTypes";
+import { MediaLightbox, type MediaPreviewItem } from "@/components/MediaLightbox";
 
 const ICONS: Record<NodeType, LucideIcon> = {
   TEXT: FileText,
@@ -37,18 +43,82 @@ export function NodeView({ data, selected }: NodeProps) {
   const type: NodeType = d.type ?? "TEXT";
   const Icon = ICONS[type];
   const previewId = d.resultAssetId || d.assetId;
+  const inputs = NODE_INPUTS[type];
+  const [preview, setPreview] = useState<MediaPreviewItem | null>(null);
+
+  // 保存到资产（需求 4）：文本/图片/视频/音频常驻按钮，空节点置灰。
+  const saveable = type === "TEXT" || type === "IMAGE" || type === "VIDEO" || type === "AUDIO";
+  const currentAssetId = (d.resultAssetId as string) || (d.assetId as string) || undefined;
+  const hasResult = type === "TEXT" ? typeof d.resultText === "string" && d.resultText.length > 0 : !!currentAssetId;
+  const [saveState, setSaveState] = useState<"idle" | "saving" | "saved">("idle");
+  const [saveErr, setSaveErr] = useState("");
+
+  async function saveToAssets() {
+    if (!hasResult || saveState === "saving" || saveState === "saved") return;
+    setSaveState("saving");
+    setSaveErr("");
+    try {
+      if (type === "TEXT") {
+        const res = await fetch("/api/assets/text", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name: (d.label as string) || "文本", content: d.resultText as string }),
+        });
+        const dd = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(dd.error || "保存失败");
+      } else {
+        const res = await fetch(`/api/assets/${currentAssetId}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ hidden: false }),
+        });
+        const dd = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(dd.error || "保存失败");
+      }
+      setSaveState("saved");
+    } catch (e) {
+      setSaveErr(e instanceof Error ? e.message : "保存失败");
+      setSaveState("idle");
+    }
+  }
+
+  function openPreview(kind: MediaPreviewItem["kind"]) {
+    setPreview({ kind, assetId: previewId ?? undefined, title: String(d.label ?? "") });
+  }
 
   return (
     <div
-      className={`min-w-[168px] max-w-[220px] rounded-xl border bg-white p-3 shadow-soft transition ${
+      className={`relative min-w-[168px] max-w-[220px] rounded-xl border bg-white p-3 pl-6 shadow-soft transition ${
         selected ? "border-brand ring-2 ring-brand/20" : "border-ink-200"
       }`}
     >
-      <Handle
-        type="target"
-        position={Position.Left}
-        className="!h-2.5 !w-2.5 !border-2 !border-white !bg-ink-400"
-      />
+      {inputs.map((port, i) => (
+        <Handle
+          key={port.id}
+          id={port.id}
+          type="target"
+          position={Position.Left}
+          style={{
+            top: `${((i + 1) / (inputs.length + 1)) * 100}%`,
+            background: PORT_COLORS[port.accepts[0]],
+          }}
+          className="!h-2.5 !w-2.5 !border-2 !border-white"
+          title={`${port.label}（接受 ${port.accepts.join("/")}）`}
+        />
+      ))}
+      {inputs.length > 1 &&
+        inputs.map((port, i) => (
+          <span
+            key={`label-${port.id}`}
+            className="pointer-events-none absolute left-1 text-[9px] leading-none text-ink-400"
+            style={{
+              top: `${((i + 1) / (inputs.length + 1)) * 100}%`,
+              transform: "translateY(-50%)",
+            }}
+          >
+            {port.label}
+          </span>
+        ))}
       <div className="flex items-center gap-2">
         <span
           className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-md ${TINTS[type]}`}
@@ -59,31 +129,76 @@ export function NodeView({ data, selected }: NodeProps) {
           <div className="truncate text-sm font-medium text-ink-800">
             {d.label || NODE_TYPE_LABELS[type]}
           </div>
-          <div className="text-[10px] text-ink-400">{NODE_TYPE_LABELS[type]}</div>
+          <div className="text-[10px] text-ink-400">
+            {type === "TEXT" && TEXT_MODE_LABELS[d.textMode as keyof typeof TEXT_MODE_LABELS]
+              ? `${NODE_TYPE_LABELS[type]} · ${TEXT_MODE_LABELS[d.textMode as keyof typeof TEXT_MODE_LABELS]}`
+              : NODE_TYPE_LABELS[type]}
+          </div>
         </div>
       </div>
 
       {previewId && type === "IMAGE" && (
-        // eslint-disable-next-line @next/next/no-img-element
-        <img
-          src={`/api/files/${previewId}`}
-          alt={d.label}
-          className="mt-2 h-24 w-full rounded-lg object-cover"
-        />
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            openPreview("IMAGE");
+          }}
+          className="group/media relative mt-2 block w-full overflow-hidden rounded-lg"
+          title="点击查看大图"
+        >
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img
+            src={`/api/files/${previewId}`}
+            alt={d.label}
+            className="h-24 w-full rounded-lg object-cover"
+          />
+          <span className="absolute right-1.5 top-1.5 flex items-center gap-1 rounded bg-black/50 px-1.5 py-1 text-[10px] text-white opacity-0 transition group-hover/media:opacity-100">
+            <Maximize2 className="h-3 w-3" />
+            查看
+          </span>
+        </button>
       )}
 
       {previewId && type === "VIDEO" && (
-        // eslint-disable-next-line jsx-a11y/media-has-caption
-        <video
-          src={`/api/files/${previewId}`}
-          controls
-          className="mt-2 h-24 w-full rounded-lg object-cover"
-        />
+        <div className="group/media relative mt-2">
+          {/* eslint-disable-next-line jsx-a11y/media-has-caption */}
+          <video
+            src={`/api/files/${previewId}`}
+            controls
+            className="h-24 w-full rounded-lg object-cover"
+          />
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              openPreview("VIDEO");
+            }}
+            className="absolute right-1.5 top-1.5 flex items-center gap-1 rounded bg-black/50 px-1.5 py-1 text-[10px] text-white opacity-0 transition group-hover/media:opacity-100"
+            title="全屏播放"
+          >
+            <Maximize2 className="h-3 w-3" />
+            查看
+          </button>
+        </div>
       )}
 
       {previewId && type === "AUDIO" && (
-        // eslint-disable-next-line jsx-a11y/media-has-caption
-        <audio src={`/api/files/${previewId}`} controls className="mt-2 w-full" />
+        <div className="mt-2 flex items-center gap-1.5">
+          {/* eslint-disable-next-line jsx-a11y/media-has-caption */}
+          <audio src={`/api/files/${previewId}`} controls className="w-full min-w-0" />
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              openPreview("AUDIO");
+            }}
+            className="shrink-0 rounded p-1 text-ink-400 transition hover:bg-ink-50 hover:text-brand"
+            title="放大查看"
+          >
+            <Maximize2 className="h-4 w-4" />
+          </button>
+        </div>
       )}
 
       {d.prompt && type !== "IMAGE" && (
@@ -99,11 +214,45 @@ export function NodeView({ data, selected }: NodeProps) {
         </div>
       )}
 
+      {saveable && (
+        <div className="mt-2 flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              void saveToAssets();
+            }}
+            disabled={!hasResult || saveState === "saving" || saveState === "saved"}
+            className={`nodrag flex-1 rounded-md border px-2 py-1 text-[10px] transition ${
+              saveState === "saved"
+                ? "border-emerald-200 bg-emerald-50 text-emerald-600"
+                : hasResult
+                  ? "border-ink-200 text-ink-600 hover:border-brand hover:text-brand"
+                  : "cursor-not-allowed border-ink-100 bg-ink-50 text-ink-300"
+            }`}
+            title={saveState === "saved" ? "已保存到资产库" : "保存到资产库"}
+          >
+            {saveState === "saving" ? "保存中…" : saveState === "saved" ? "已保存" : "保存到资产"}
+          </button>
+        </div>
+      )}
+      {saveErr && <div className="mt-1 text-[9px] text-red-500">{saveErr}</div>}
+
       <Handle
+        id={OUTPUT_PORT_ID}
         type="source"
         position={Position.Right}
-        className="!h-2.5 !w-2.5 !border-2 !border-white !bg-ink-400"
+        style={{ background: PORT_COLORS[NODE_OUTPUT[type]] }}
+        className="!h-2.5 !w-2.5 !border-2 !border-white"
+        title={`输出：${NODE_OUTPUT[type]}`}
       />
+
+      {preview &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <MediaLightbox item={preview} onClose={() => setPreview(null)} />,
+          document.body,
+        )}
     </div>
   );
 }

@@ -9,8 +9,8 @@ import {
   Controls,
   applyNodeChanges,
   applyEdgeChanges,
-  addEdge,
   useReactFlow,
+  useViewport,
   type NodeChange,
   type EdgeChange,
   type Connection,
@@ -29,8 +29,9 @@ import {
 } from "lucide-react";
 import { NodeView } from "./NodeView";
 import { EdgeView } from "./EdgeView";
-import type { CanvasRFNode, CanvasRFEdge } from "@/lib/canvasTypes";
+import type { CanvasRFNode, CanvasRFEdge, NodeResult } from "@/lib/canvasTypes";
 import { NODE_TYPE_LABELS, type NodeType } from "@/lib/nodeTypes";
+import { NODE_INPUTS, OUTPUT_PORT_ID, isConnectable, defaultTargetPort } from "@/lib/nodePorts";
 import { randomUUID } from "@/lib/uuid";
 import { NodeEditorPanel } from "./NodeEditorPanel";
 import { ScriptNodePanel } from "./ScriptNodePanel";
@@ -42,12 +43,26 @@ import { PublishDialog } from "@/components/works/PublishDialog";
 const nodeTypes = { base: NodeView };
 const edgeTypes = { base: EdgeView };
 
+// 节点按类型自动编号：取当前画布同类节点 label 中「类型名+数字」的最大值 + 1
+function nextNodeLabel(type: NodeType, nodes: CanvasRFNode[]): string {
+  const base = NODE_TYPE_LABELS[type];
+  const re = new RegExp(`^${base}(\\d+)$`);
+  let max = 0;
+  for (const n of nodes) {
+    if (n.data.type !== type) continue;
+    const m = re.exec(String(n.data.label ?? ""));
+    if (m) max = Math.max(max, parseInt(m[1], 10));
+  }
+  return `${base}${max + 1}`;
+}
+
 type PanelKey = "nodes" | "assets" | "library";
 type ProjectCanvas = { id: string; name: string };
 
 export function CanvasEditor({ canvasId }: { canvasId: string }) {
   const router = useRouter();
   const { screenToFlowPosition, fitView, deleteElements } = useReactFlow();
+  const viewport = useViewport();
 
   const [nodes, setNodes] = useState<CanvasRFNode[]>([]);
   const [edges, setEdges] = useState<CanvasRFEdge[]>([]);
@@ -59,10 +74,12 @@ export function CanvasEditor({ canvasId }: { canvasId: string }) {
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
   const [panel, setPanel] = useState<PanelKey>("nodes");
   const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState(false);
   const [publishing, setPublishing] = useState(false);
 
   const nodesRef = useRef(nodes);
   const edgesRef = useRef(edges);
+  const selectedIdRef = useRef(selectedId);
   const undoStack = useRef<{ nodes: CanvasRFNode[]; edges: CanvasRFEdge[] }[]>([]);
   const redoStack = useRef<{ nodes: CanvasRFNode[]; edges: CanvasRFEdge[] }[]>([]);
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -103,15 +120,25 @@ export function CanvasEditor({ canvasId }: { canvasId: string }) {
         id: e.id,
         source: e.source,
         target: e.target,
+        data: e.data ?? {},
       })),
     });
-    await fetch(`/api/canvases/${canvasId}/state`, {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body,
-    }).catch(() => {});
-    dirtyRef.current = false;
-    setSaving(false);
+    try {
+      const res = await fetch(`/api/canvases/${canvasId}/state`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body,
+        keepalive: true,
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      dirtyRef.current = false;
+      setSaveError(false);
+    } catch {
+      // 保存失败：保持 dirty，等待下一次 scheduleSave 或 beforeunload 重试
+      setSaveError(true);
+    } finally {
+      setSaving(false);
+    }
   }, [canvasId]);
 
   const commit = useCallback(
@@ -141,12 +168,22 @@ export function CanvasEditor({ canvasId }: { canvasId: string }) {
           })),
         );
         setEdgesAndRef(
-          d.edges.map((e: any) => ({
-            id: e.id,
-            source: e.source,
-            target: e.target,
-            type: "base",
-          })),
+          d.edges.map((e: any) => {
+            const targetType = d.nodes.find((n: any) => n.id === e.target)?.type ?? "TEXT";
+            let targetPort: string | undefined = e.data?.targetPort;
+            // 旧数据兼容：剪辑器「audio」输入口已拆分为 voice/sfx/bgm，旧连线 audio → bgm
+            if (targetType === "EDITOR" && targetPort === "audio") targetPort = "bgm";
+            const fallbackPort = NODE_INPUTS[targetType as keyof typeof NODE_INPUTS]?.[0]?.id;
+            return {
+              id: e.id,
+              source: e.source,
+              target: e.target,
+              type: "base",
+              sourceHandle: e.data?.sourcePort ?? OUTPUT_PORT_ID,
+              targetHandle: targetPort ?? fallbackPort,
+              data: { ...(e.data ?? {}), ...(targetPort ? { targetPort } : {}) },
+            };
+          }),
         );
         setLoaded(true);
       });
@@ -172,6 +209,58 @@ export function CanvasEditor({ canvasId }: { canvasId: string }) {
     return () => window.removeEventListener("beforeunload", handler);
   }, [saveNow]);
 
+  // 选中节点变化同步到 ref（供画布级轮询器读取最新选中）
+  useEffect(() => {
+    selectedIdRef.current = selectedId;
+  }, [selectedId]);
+
+  // 画布级 job 轮询：面板关闭后仍在运行的任务，结果统一写回对应节点
+  useEffect(() => {
+    if (!loaded) return;
+    const timer = setInterval(() => {
+      const generating = nodesRef.current.filter(
+        (n) => typeof n.data.activeJobId === "string" && (n.data.activeJobId as string).length > 0,
+      );
+      for (const n of generating) {
+        if (n.id === selectedIdRef.current) continue; // 选中节点由面板自己写回，避免重复
+        const jobId = n.data.activeJobId as string;
+        fetch(`/api/jobs/${jobId}`)
+          .then((r) => r.json())
+          .then((d) => {
+            const job = d.job;
+            if (!job) return;
+            const node = nodesRef.current.find((x) => x.id === n.id);
+            if (!node) return;
+            if (job.status === "SUCCESS") {
+              // 生成任务产物是 assetId/text；导出任务产物是 mp4AssetId（成片）
+              const assetId =
+                (job.result?.assetId as string | undefined) ??
+                (job.result?.mp4AssetId as string | undefined);
+              const text = job.result?.text as string | undefined;
+              const results = (node.data.results as NodeResult[] | undefined) ?? [];
+              const item: NodeResult = {
+                id: randomUUID(),
+                ...(assetId ? { assetId } : {}),
+                ...(text ? { text } : {}),
+                createdAt: Date.now(),
+              };
+              updateNodeData(n.id, {
+                ...(assetId || text ? { results: [...results, item] } : { results }),
+                ...(assetId ? { resultAssetId: assetId } : {}),
+                ...(text ? { resultText: text } : {}),
+                activeJobId: null,
+              });
+            } else if (job.status === "FAILED" || job.status === "CANCELLED") {
+              updateNodeData(n.id, { activeJobId: null });
+            }
+          })
+          .catch(() => {});
+      }
+    }, 1000);
+    return () => clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loaded]);
+
   function onNodesChange(changes: NodeChange<CanvasRFNode>[]) {
     const next = applyNodeChanges(changes, nodesRef.current);
     setNodesAndRef(next);
@@ -188,35 +277,96 @@ export function CanvasEditor({ canvasId }: { canvasId: string }) {
   }
 
   function onConnect(conn: Connection) {
-    const next = addEdge(
-      { ...conn, id: randomUUID(), type: "base" },
-      edgesRef.current,
-    );
+    const sourceNode = nodesRef.current.find((n) => n.id === conn.source);
+    const targetNode = nodesRef.current.find((n) => n.id === conn.target);
+    if (!sourceNode || !targetNode) return;
+    const sourcePort = conn.sourceHandle ?? OUTPUT_PORT_ID;
+    const targetPort = conn.targetHandle ?? "";
+    // 类型不匹配：拒绝连线
+    if (!isConnectable(sourceNode.data.type, targetNode.data.type, targetPort)) return;
+    const edge: CanvasRFEdge = {
+      id: randomUUID(),
+      source: conn.source,
+      target: conn.target,
+      sourceHandle: sourcePort,
+      targetHandle: targetPort || undefined,
+      type: "base",
+      data: { sourcePort, targetPort },
+    };
+    const next = [...edgesRef.current, edge];
     setEdgesAndRef(next);
     commit(nodesRef.current, next);
+  }
+
+  function onNodeDragStart() {
+    // 拖动节点时隐藏编辑面板（需求 1）
+    setSelectedId(null);
   }
 
   function onNodeDragStop() {
     commit(nodesRef.current, edgesRef.current);
   }
 
+  function onNodeClick(_e: React.MouseEvent, node: CanvasRFNode) {
+    // 仅「点击」（非拖动）打开编辑面板
+    setSelectedId(node.id);
+    setSelectedEdgeId(null);
+  }
+
   function onSelectionChange({ nodes: sel, edges: selEdges }: { nodes: CanvasRFNode[]; edges: CanvasRFEdge[] }) {
-    setSelectedId(sel.length === 1 ? sel[0].id : null);
+    // 单选打开面板改由 onNodeClick 触发，避免拖动/框选误弹；此处仅清空。
+    if (sel.length !== 1) setSelectedId(null);
     setSelectedEdgeId(selEdges.length === 1 ? selEdges[0].id : null);
   }
 
   function addNode(type: NodeType, pos?: { x: number; y: number }, extra?: object) {
     const id = randomUUID();
+    // 无指定位置：生成在屏幕（可视视口）中心 + 少量随机偏移，避免重叠。
+    let position = pos;
+    if (!position) {
+      const c = screenToFlowPosition({ x: window.innerWidth / 2, y: window.innerHeight / 2 });
+      position = {
+        x: c.x + (Math.random() - 0.5) * 120,
+        y: c.y + (Math.random() - 0.5) * 120,
+      };
+    }
     const node: CanvasRFNode = {
       id,
       type: "base",
-      position: pos ?? { x: 120 + Math.random() * 160, y: 100 + Math.random() * 160 },
-      data: { type, label: NODE_TYPE_LABELS[type], prompt: "", ...extra },
+      position,
+      data: { type, label: nextNodeLabel(type, nodesRef.current), ...extra },
     };
     const next = [...nodesRef.current, node];
     setNodesAndRef(next);
     commit(next, edgesRef.current);
     setSelectedId(id);
+  }
+
+  // @ 引用节点：自动连一条带类型默认口的实线
+  function connectNodeRef(sourceId: string) {
+    const sourceNode = nodesRef.current.find((n) => n.id === sourceId);
+    const targetNode = nodesRef.current.find((n) => n.id === selectedId);
+    if (!sourceNode || !targetNode) return;
+    const targetPort = defaultTargetPort(sourceNode.data.type, targetNode.data.type);
+    if (!targetPort) return;
+    if (
+      edgesRef.current.some(
+        (e) => e.source === sourceId && e.target === targetNode.id && e.data?.targetPort === targetPort,
+      )
+    )
+      return;
+    const edge: CanvasRFEdge = {
+      id: randomUUID(),
+      source: sourceId,
+      target: targetNode.id,
+      sourceHandle: OUTPUT_PORT_ID,
+      targetHandle: targetPort,
+      type: "base",
+      data: { sourcePort: OUTPUT_PORT_ID, targetPort },
+    };
+    const next = [...edgesRef.current, edge];
+    setEdgesAndRef(next);
+    commit(nodesRef.current, next);
   }
 
   function updateNodeData(id: string, patch: Record<string, unknown>) {
@@ -225,6 +375,15 @@ export function CanvasEditor({ canvasId }: { canvasId: string }) {
     );
     setNodesAndRef(next);
     commit(next, edgesRef.current);
+  }
+
+  // 更新节点数据但不推入画布撤销栈（供面板内撤销自管理历史）
+  function updateNodeDataNoUndo(id: string, patch: Record<string, unknown>) {
+    const next = nodesRef.current.map((n) =>
+      n.id === id ? { ...n, data: { ...n.data, ...patch } } : n,
+    );
+    setNodesAndRef(next);
+    scheduleSave();
   }
 
   // 删除统一走 deleteElements：会一并清理相关连线，并触发 onDelete 记录一次撤销。
@@ -362,6 +521,31 @@ export function CanvasEditor({ canvasId }: { canvasId: string }) {
 
   const selectedNode = selectedId ? nodes.find((n) => n.id === selectedId) : null;
 
+  // 生成节点面板锚定在节点正下方（脚本/剪辑器仍底部停靠）
+  const nodePanelPos = (() => {
+    if (!selectedNode) return null;
+    const t = selectedNode.data.type;
+    if (t === "SCRIPT" || t === "EDITOR") return null;
+    if (typeof window === "undefined") return null;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const nx = selectedNode.position.x * viewport.zoom + viewport.x;
+    const ny = selectedNode.position.y * viewport.zoom + viewport.y;
+    const panelW = 600;
+    const nodeW = 200;
+    const nodeH = 140;
+    const panelH = 560;
+    const gap = 12;
+    let left = nx + nodeW / 2 - panelW / 2;
+    left = Math.max(gap, Math.min(left, vw - panelW - gap));
+    let top = ny + nodeH + gap;
+    if (top + panelH > vh - gap) {
+      top = ny - panelH - gap;
+      if (top < gap) top = gap;
+    }
+    return { left, top };
+  })();
+
   return (
     <div className="flex h-screen w-screen flex-col bg-ink-50">
       {/* 顶栏 */}
@@ -406,7 +590,9 @@ export function CanvasEditor({ canvasId }: { canvasId: string }) {
           </div>
         </div>
         <div className="flex items-center gap-2">
-          <span className="text-xs text-ink-400">{saving ? "保存中…" : "已保存"}</span>
+          <span className={`text-xs ${saveError ? "text-red-600" : "text-ink-400"}`}>
+            {saving ? "保存中…" : saveError ? "保存失败" : "已保存"}
+          </span>
           <button onClick={undo} className="rounded p-1.5 text-ink-500 hover:bg-ink-50" title="撤销 Ctrl+Z">
             <Undo2 className="h-4 w-4" />
           </button>
@@ -459,6 +645,8 @@ export function CanvasEditor({ canvasId }: { canvasId: string }) {
             onNodesChange={onNodesChange}
             onEdgesChange={onEdgesChange}
             onConnect={onConnect}
+            onNodeClick={onNodeClick}
+            onNodeDragStart={onNodeDragStart}
             onNodeDragStop={onNodeDragStop}
             onSelectionChange={onSelectionChange}
             onBeforeDelete={onBeforeDelete}
@@ -477,6 +665,7 @@ export function CanvasEditor({ canvasId }: { canvasId: string }) {
         {/* 节点输入框 */}
         {selectedNode && selectedNode.data.type === "SCRIPT" ? (
           <ScriptNodePanel
+            key={selectedNode.id}
             node={selectedNode}
             onClose={() => setSelectedId(null)}
             onChange={(patch) => updateNodeData(selectedNode.id, patch)}
@@ -484,16 +673,31 @@ export function CanvasEditor({ canvasId }: { canvasId: string }) {
           />
         ) : selectedNode && selectedNode.data.type === "EDITOR" ? (
           <EditorNodePanel
+            key={selectedNode.id}
             node={selectedNode}
-            onClose={() => setSelectedId(null)}
+            nodes={nodes}
+            edges={edges}
+            onClose={() => {
+              setSelectedId(null);
+              if (dirtyRef.current) void saveNow();
+            }}
             onChange={(patch) => updateNodeData(selectedNode.id, patch)}
+            onChangeNoUndo={(patch) => updateNodeDataNoUndo(selectedNode.id, patch)}
+            saving={saving}
+            saveError={saveError}
             onDelete={() => deleteNode(selectedNode.id)}
           />
         ) : selectedNode ? (
           <NodeEditorPanel
+            key={selectedNode.id}
             node={selectedNode}
+            nodes={nodes}
+            edges={edges}
+            position={nodePanelPos ?? undefined}
             onClose={() => setSelectedId(null)}
             onChange={(patch) => updateNodeData(selectedNode.id, patch)}
+            onUpdateNode={updateNodeData}
+            onConnectRef={connectNodeRef}
             onSpawn={(type, data, pos) => addNode(type, pos, data)}
             onDelete={() => deleteNode(selectedNode.id)}
           />
@@ -525,10 +729,7 @@ export function CanvasEditor({ canvasId }: { canvasId: string }) {
               (t) => (
                 <button
                   key={t}
-                  onClick={() => {
-                    addNode(t);
-                    setPanel("library");
-                  }}
+                  onClick={() => addNode(t)}
                   className="rounded-lg border border-ink-200 px-3 py-2 text-sm text-ink-700 transition hover:border-brand hover:text-brand"
                 >
                   {NODE_TYPE_LABELS[t]}

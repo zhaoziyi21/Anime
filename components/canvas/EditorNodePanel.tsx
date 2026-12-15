@@ -1,49 +1,192 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   X,
   Plus,
+  Upload,
   Trash2,
   Film,
   Download,
   Music,
   Mic,
   Volume2,
+  ArrowUp,
+  ArrowDown,
+  ZoomIn,
+  ZoomOut,
+  Maximize2,
+  Scissors,
+  Play,
+  Pause,
+  Undo2,
+  Redo2,
 } from "lucide-react";
-import type { CanvasRFNode } from "@/lib/canvasTypes";
+import type { CanvasRFNode, CanvasRFEdge } from "@/lib/canvasTypes";
 import { randomUUID } from "@/lib/uuid";
+import {
+  migrateEditorData,
+  xToTime,
+  snapTime,
+  clamp,
+  formatTimecode,
+  trimClipToRange,
+  type Timeline,
+  type TimelineClip,
+} from "@/lib/timeline";
 
-// 剪辑器节点：多轨时间线（V 视频 / A1 对白 / A2 BGM / A3 音效）。
-// 数据存于 node.data.editor，导出走 /api/export（后端 ffmpeg 多轨合成）。
+// 剪辑器节点：多轨时间线（V 视频 / A3 BGM，A1 对白 / A2 音效暂挂片段上）。
+// 视频/音频节点连到本节点后，自动把产物导入对应轨道；片段可拖拽排序、首尾裁剪。
+// 数据存于 node.data.editor（v2 时间线），导出走 /api/export（后端 ffmpeg 多轨合成）。
 
 type Asset = { id: string; name: string; kind: "IMAGE" | "VIDEO" | "AUDIO" | "TEXT" };
 
-type EditorClip = {
-  id: string;
-  assetId: string;
-  name: string;
-  kind: "image" | "video";
-  duration: number;
-  transition: "none" | "fade" | "black";
-  subtitle: string;
-  voiceAssetId?: string;
-  sfxAssetId?: string;
-};
+const DEFAULT_PX_PER_SEC = 28;
+const MIN_PX_PER_SEC = 8;
+const MAX_PX_PER_SEC = 160;
+const LABEL_COL_W = 96;
 
-type EditorBgm = {
-  id: string;
-  assetId: string;
-  name: string;
-  volume: number;
-  loop: boolean;
-  fadeIn: number;
-  fadeOut: number;
-};
+// 重排 V 轨：按顺序累计 startTime，BGM 铺满整条时间线，A1/A2 有 parentClipId 的对齐到父片段。
+// 返回新 Timeline（纯函数）。
+function renumber(tl: Timeline): Timeline {
+  let t = 0;
+  const V = tl.tracks.V.map((c, i) => {
+    const n = { ...c, startTime: t };
+    t += Math.max(1, c.duration);
+    // 末尾片段无下一片段，清理残留转场
+    if (i === tl.tracks.V.length - 1 && n.transitionOut) n.transitionOut = undefined;
+    return n;
+  });
+  const total = t;
+  const VById = new Map(V.map((c) => [c.id, c]));
+  const realign = (track: TimelineClip[]): TimelineClip[] =>
+    track
+      .filter((a) => !a.parentClipId || VById.has(a.parentClipId))
+      .map((a) => {
+        if (!a.parentClipId) return a;
+        const parent = VById.get(a.parentClipId)!;
+        return { ...a, startTime: parent.startTime, duration: parent.duration };
+      });
+  const A1 = realign(tl.tracks.A1);
+  const A2 = realign(tl.tracks.A2);
+  const A3 = tl.tracks.A3.map((b) => ({ ...b, startTime: 0, duration: total || 1 }));
+  return { ...tl, tracks: { ...tl.tracks, V, A1, A2, A3 } };
+}
 
-type EditorData = { clips: EditorClip[]; bgm: EditorBgm[] };
+// ---- 音频波形（异步解码 + 峰值缓存） ----
 
-const DEFAULT_DATA: EditorData = { clips: [], bgm: [] };
+type Peaks = number[];
+
+const waveformCache = new Map<string, Promise<Peaks | null>>();
+let sharedAudioCtx: AudioContext | null = null;
+
+function getAudioCtx(): AudioContext {
+  if (!sharedAudioCtx) sharedAudioCtx = new AudioContext();
+  return sharedAudioCtx;
+}
+
+const WAVEFORM_RES = 200; // 固定高分辨率峰值，组件内按宽度降采样
+
+function loadPeaks(assetId: string): Promise<Peaks | null> {
+  const hit = waveformCache.get(assetId);
+  if (hit) return hit;
+  const p = (async () => {
+    try {
+      const res = await fetch(`/api/files/${assetId}`);
+      if (!res.ok) return null;
+      const buf = await res.arrayBuffer();
+      const audio = await getAudioCtx().decodeAudioData(buf);
+      const data = audio.getChannelData(0);
+      const peaks: number[] = new Array(WAVEFORM_RES).fill(0);
+      const step = Math.max(1, Math.floor(data.length / WAVEFORM_RES));
+      for (let b = 0; b < WAVEFORM_RES; b++) {
+        const start = b * step;
+        const end = Math.min(data.length, start + step);
+        let max = 0;
+        for (let i = start; i < end; i++) {
+          const v = Math.abs(data[i]);
+          if (v > max) max = v;
+        }
+        peaks[b] = max;
+      }
+      const maxPeak = Math.max(1e-4, ...peaks);
+      return peaks.map((v) => v / maxPeak);
+    } catch {
+      return null;
+    }
+  })();
+  waveformCache.set(assetId, p);
+  return p;
+}
+
+function downsamplePeaks(peaks: Peaks, buckets: number): Peaks {
+  if (buckets >= peaks.length) return peaks;
+  const out: number[] = new Array(buckets).fill(0);
+  const step = peaks.length / buckets;
+  for (let b = 0; b < buckets; b++) {
+    const start = Math.floor(b * step);
+    const end = Math.max(start + 1, Math.floor((b + 1) * step));
+    let max = 0;
+    for (let i = start; i < end && i < peaks.length; i++) max = Math.max(max, peaks[i]);
+    out[b] = max;
+  }
+  return out;
+}
+
+function Waveform({ assetId, width, height }: { assetId: string; width?: number; height: number }) {
+  const [peaks, setPeaks] = useState<Peaks | null>(null);
+  const [measured, setMeasured] = useState<number | null>(null);
+  const boxRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    let mounted = true;
+    loadPeaks(assetId).then((p) => {
+      if (mounted) setPeaks(p);
+    });
+    return () => {
+      mounted = false;
+    };
+  }, [assetId]);
+
+  // 未显式指定宽度时，按容器宽度自适应（修 BGM 波形写死 600 的问题）
+  useEffect(() => {
+    if (width != null) return;
+    const el = boxRef.current;
+    if (!el) return;
+    const update = () => setMeasured(Math.max(40, el.clientWidth));
+    update();
+    if (typeof ResizeObserver !== "undefined") {
+      const ro = new ResizeObserver(update);
+      ro.observe(el);
+      return () => ro.disconnect();
+    }
+  }, [width]);
+
+  const w = width ?? measured ?? 600;
+  if (!peaks) return <div ref={boxRef} className="h-full w-full bg-black/10" />;
+  const buckets = Math.max(8, Math.min(peaks.length, Math.floor(w / 3)));
+  const bars = downsamplePeaks(peaks, buckets);
+  const barW = w / bars.length;
+  return (
+    <div ref={boxRef} className="h-full w-full">
+      <svg viewBox={`0 0 ${w} ${height}`} preserveAspectRatio="none" className="block h-full w-full">
+        {bars.map((p, i) => {
+          const bh = Math.max(1, p * height);
+          return (
+            <rect
+              key={i}
+              x={i * barW}
+              y={(height - bh) / 2}
+              width={Math.max(0.5, barW - 0.5)}
+              height={bh}
+              fill="currentColor"
+              opacity={0.8}
+            />
+          );
+        })}
+      </svg>
+    </div>
+  );
+}
 
 async function pollJob(jobId: string) {
   for (;;) {
@@ -61,23 +204,60 @@ async function pollJob(jobId: string) {
 
 export function EditorNodePanel({
   node,
+  nodes,
+  edges,
   onClose,
   onChange,
+  onChangeNoUndo,
+  saving,
+  saveError,
   onDelete,
 }: {
   node: CanvasRFNode;
+  nodes: CanvasRFNode[];
+  edges: CanvasRFEdge[];
   onClose: () => void;
   onChange: (patch: Record<string, unknown>) => void;
+  onChangeNoUndo: (patch: Record<string, unknown>) => void;
+  saving: boolean;
+  saveError: boolean;
   onDelete: () => void;
 }) {
-  const [data, setData] = useState<EditorData>(
-    (node.data.editor as EditorData) ?? DEFAULT_DATA,
-  );
+  const [timeline, setTimeline] = useState<Timeline>(() => migrateEditorData(node.data.editor));
+  const [label, setLabel] = useState<string>((node.data.label as string) ?? "");
   const [assets, setAssets] = useState<Asset[]>([]);
   const [exporting, setExporting] = useState(false);
+  const [noSubtitle, setNoSubtitle] = useState(false);
   const [exportAssetId, setExportAssetId] = useState<string | null>(null);
   const [zipAssetId, setZipAssetId] = useState<string | null>(null);
   const [error, setError] = useState("");
+  const [importing, setImporting] = useState(false);
+  const [audioImportTrack, setAudioImportTrack] = useState<"A1" | "A2" | "A3">("A3");
+  const [dragIndex, setDragIndex] = useState<number | null>(null);
+  const [dropIndex, setDropIndex] = useState<number | null>(null);
+  const [selection, setSelection] = useState<Set<string>>(new Set());
+  const [pxPerSec, setPxPerSec] = useState(DEFAULT_PX_PER_SEC);
+  const [playhead, setPlayhead] = useState(0);
+  const [playing, setPlaying] = useState(false);
+  const [inPoint, setInPoint] = useState<number | null>(null);
+  const [outPoint, setOutPoint] = useState<number | null>(null);
+  const [editMode, setEditMode] = useState<"select" | "roll">("select");
+  const [rollDraft, setRollDraft] = useState<{ seam: number; leftDur: number; rightDur: number; rightSource: number } | null>(null);
+  const rollRef = useRef<{
+    seam: number;
+    startX: number;
+    leftDur: number;
+    rightDur: number;
+    rightSource: number;
+    last?: { leftDur: number; rightDur: number; rightSource: number };
+  } | null>(null);
+  const playheadRef = useRef(0);
+  const previewVideoRef = useRef<HTMLVideoElement | null>(null);
+  const playingClipRef = useRef<TimelineClip | null>(null);
+  const trackRef = useRef<HTMLDivElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const historyRef = useRef<Timeline[]>([]);
+  const historyIdxRef = useRef(-1);
 
   useEffect(() => {
     fetch("/api/assets")
@@ -85,58 +265,750 @@ export function EditorNodePanel({
       .then((d) => setAssets(d.assets ?? []));
   }, []);
 
-  const persist = (next: EditorData) => {
-    setData(next);
-    onChange({ editor: next });
+  const persist = (next: Timeline) => {
+    const h = historyRef.current;
+    const idx = historyIdxRef.current;
+    if (h.length === 0) {
+      historyRef.current = [timeline, next];
+      historyIdxRef.current = 1;
+    } else {
+      const nh = [...h.slice(0, idx + 1), next].slice(-60);
+      historyRef.current = nh;
+      historyIdxRef.current = nh.length - 1;
+    }
+    setTimeline(next);
+    onChangeNoUndo({ editor: next });
   };
 
-  const videos = assets.filter((a) => a.kind === "IMAGE" || a.kind === "VIDEO");
-  const audios = assets.filter((a) => a.kind === "AUDIO");
+  function undoEdit() {
+    const idx = historyIdxRef.current;
+    if (idx <= 0) return;
+    const prev = historyRef.current[idx - 1];
+    historyIdxRef.current = idx - 1;
+    setTimeline(prev);
+    onChangeNoUndo({ editor: prev });
+  }
+
+  function redoEdit() {
+    const h = historyRef.current;
+    const idx = historyIdxRef.current;
+    if (idx < 0 || idx >= h.length - 1) return;
+    const next = h[idx + 1];
+    historyIdxRef.current = idx + 1;
+    setTimeline(next);
+    onChangeNoUndo({ editor: next });
+  }
+
+  // 读入边：自动把已连接节点的产物导入对应轨道
+  // video → V；voice → A1 对白；sfx → A2 音效；bgm / 旧 audio → A3 BGM
+  useEffect(() => {
+    const tl = migrateEditorData(node.data.editor);
+    const clipsToAdd: TimelineClip[] = [];
+    const voiceToAdd: TimelineClip[] = [];
+    const sfxToAdd: TimelineClip[] = [];
+    const bgmToAdd: TimelineClip[] = [];
+    const firstVId = tl.tracks.V[0]?.id;
+    for (const e of edges) {
+      if (e.target !== node.id) continue;
+      const src = nodes.find((n) => n.id === e.source);
+      if (!src) continue;
+      const port = e.data?.targetPort ?? e.targetHandle;
+      const assetId = (src.data.resultAssetId as string) || (src.data.assetId as string);
+      if (!assetId) continue;
+      const name = (src.data.label as string) || "素材";
+      if (port === "voice") {
+        if (!voiceToAdd.some((a) => a.assetId === assetId)) {
+          voiceToAdd.push({
+            id: randomUUID(),
+            assetId,
+            name,
+            kind: "audio",
+            trackId: "A1",
+            startTime: 0,
+            duration: 3,
+            sourceStart: 0,
+            parentClipId: firstVId,
+          });
+        }
+      } else if (port === "sfx") {
+        if (!sfxToAdd.some((a) => a.assetId === assetId)) {
+          sfxToAdd.push({
+            id: randomUUID(),
+            assetId,
+            name,
+            kind: "audio",
+            trackId: "A2",
+            startTime: 0,
+            duration: 3,
+            sourceStart: 0,
+            parentClipId: firstVId,
+          });
+        }
+      } else if (port === "bgm" || port === "audio") {
+        if (!bgmToAdd.some((b) => b.assetId === assetId)) {
+          bgmToAdd.push({
+            id: randomUUID(),
+            assetId,
+            name,
+            kind: "audio",
+            trackId: "A3",
+            startTime: 0,
+            duration: 1,
+            sourceStart: 0,
+            volume: 0.6,
+          });
+        }
+      } else if (!clipsToAdd.some((c) => c.assetId === assetId)) {
+        clipsToAdd.push({
+          id: randomUUID(),
+          assetId,
+          name,
+          kind: src.data.type === "IMAGE" ? "image" : "video",
+          trackId: "V",
+          startTime: 0,
+          duration: 5,
+          sourceStart: 0,
+        });
+      }
+    }
+    if (clipsToAdd.length || voiceToAdd.length || sfxToAdd.length || bgmToAdd.length) {
+      const next = renumber({
+        ...tl,
+        tracks: {
+          ...tl.tracks,
+          V: [...tl.tracks.V.filter((c) => !clipsToAdd.some((x) => x.assetId === c.assetId)), ...clipsToAdd],
+          A1: [...tl.tracks.A1.filter((a) => !voiceToAdd.some((x) => x.assetId === a.assetId)), ...voiceToAdd],
+          A2: [...tl.tracks.A2.filter((a) => !sfxToAdd.some((x) => x.assetId === a.assetId)), ...sfxToAdd],
+          A3: [...tl.tracks.A3.filter((b) => !bgmToAdd.some((x) => x.assetId === b.assetId)), ...bgmToAdd],
+        },
+      });
+      setTimeline(next);
+      onChangeNoUndo({ editor: next });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // 素材选择器：资产库（可见）+ 画布内节点产物（生成/导入）
+  const nodeVideos: Asset[] = nodes
+    .filter(
+      (n) =>
+        (n.data.type === "VIDEO" || n.data.type === "IMAGE") &&
+        ((n.data.resultAssetId as string) || (n.data.assetId as string)),
+    )
+    .map((n) => ({
+      id: ((n.data.resultAssetId as string) || (n.data.assetId as string))!,
+      name: `${(n.data.label as string) || "节点"}（节点）`,
+      kind: (n.data.type === "IMAGE" ? "IMAGE" : "VIDEO") as Asset["kind"],
+    }));
+  const nodeAudios: Asset[] = nodes
+    .filter(
+      (n) =>
+        n.data.type === "AUDIO" &&
+        ((n.data.resultAssetId as string) || (n.data.assetId as string)),
+    )
+    .map((n) => ({
+      id: ((n.data.resultAssetId as string) || (n.data.assetId as string))!,
+      name: `${(n.data.label as string) || "音频"}（节点）`,
+      kind: "AUDIO" as Asset["kind"],
+    }));
+
+  const seenVideos = new Set<string>();
+  const videos = [...nodeVideos, ...assets.filter((a) => a.kind === "IMAGE" || a.kind === "VIDEO")].filter(
+    (a) => (seenVideos.has(a.id) ? false : (seenVideos.add(a.id), true)),
+  );
+  const seenAudios = new Set<string>();
+  const audios = [...nodeAudios, ...assets.filter((a) => a.kind === "AUDIO")].filter(
+    (a) => (seenAudios.has(a.id) ? false : (seenAudios.add(a.id), true)),
+  );
+
+  const clips = timeline.tracks.V;
+  // 时间线总长只按 V 轨计算（A1/A2 对白·音效不得撑大时间线）
+  const total = clips.reduce((s, c) => s + Math.max(1, c.duration), 0);
+
+  // 滚动裁剪草稿期间，用草稿时长渲染受影响的两个片段
+  const displayClips = clips.map((c, i) => {
+    if (rollDraft && i === rollDraft.seam) return { ...c, duration: rollDraft.leftDur };
+    if (rollDraft && i === rollDraft.seam + 1) return { ...c, duration: rollDraft.rightDur, sourceStart: rollDraft.rightSource };
+    return c;
+  });
+  const seamPositions: number[] = [];
+  {
+    let acc = 0;
+    for (let i = 0; i < displayClips.length - 1; i++) {
+      acc += displayClips[i].duration;
+      seamPositions.push(acc * pxPerSec);
+    }
+  }
 
   function addClip(asset: Asset) {
-    const clip: EditorClip = {
+    const clip: TimelineClip = {
       id: randomUUID(),
       assetId: asset.id,
       name: asset.name,
       kind: asset.kind === "VIDEO" ? "video" : "image",
+      trackId: "V",
+      startTime: 0,
       duration: 5,
-      transition: "none",
-      subtitle: "",
+      sourceStart: 0,
+      transitionOut: undefined,
     };
-    persist({ ...data, clips: [...data.clips, clip] });
+    persist(renumber({ ...timeline, tracks: { ...timeline.tracks, V: [...timeline.tracks.V, clip] } }));
   }
 
-  function patchClip(id: string, patch: Partial<EditorClip>) {
-    persist({
-      ...data,
-      clips: data.clips.map((c) => (c.id === id ? { ...c, ...patch } : c)),
-    });
+  function patchClip(id: string, patch: Partial<TimelineClip>) {
+    persist(
+      renumber({
+        ...timeline,
+        tracks: {
+          ...timeline.tracks,
+          V: timeline.tracks.V.map((c) => (c.id === id ? { ...c, ...patch } : c)),
+        },
+      }),
+    );
   }
 
   function removeClip(id: string) {
-    persist({ ...data, clips: data.clips.filter((c) => c.id !== id) });
+    const arr = timeline.tracks.V;
+    const idx = arr.findIndex((c) => c.id === id);
+    let V = arr.filter((c) => c.id !== id);
+    // 删除中间片段后，清理前一片段指向被删片段的转场
+    if (idx > 0 && idx < arr.length - 1) {
+      const prevId = arr[idx - 1].id;
+      V = V.map((c) => (c.id === prevId ? { ...c, transitionOut: undefined } : c));
+    }
+    persist(renumber({ ...timeline, tracks: { ...timeline.tracks, V } }));
   }
 
-  function addBgm(asset: Asset) {
-    persist({
-      ...data,
-      bgm: [...data.bgm, { id: randomUUID(), assetId: asset.id, name: asset.name, volume: 0.6, loop: false, fadeIn: 0, fadeOut: 0 }],
+  function moveClip(from: number, to: number) {
+    if (from === to) return;
+    const arr = timeline.tracks.V;
+    const V = [...arr];
+    const [item] = V.splice(from, 1);
+    V.splice(to, 0, item);
+    // 重排改变相邻关系：清理移动片段与其前后相邻片段的转场，避免转场错误作用到新邻居
+    const stale = new Set<string>([item.id]);
+    if (from > 0) stale.add(arr[from - 1].id);
+    if (to > 0) stale.add(V[to - 1].id);
+    const cleaned = V.map((c, i) =>
+      i === V.length - 1 || stale.has(c.id) ? { ...c, transitionOut: undefined } : c,
+    );
+    persist(renumber({ ...timeline, tracks: { ...timeline.tracks, V: cleaned } }));
+  }
+
+  // 滚动裁剪：一次提交同时改左右两个片段
+  function patchRoll(leftId: string, leftPatch: Partial<TimelineClip>, rightId: string, rightPatch: Partial<TimelineClip>) {
+    persist(
+      renumber({
+        ...timeline,
+        tracks: {
+          ...timeline.tracks,
+          V: timeline.tracks.V.map((c) =>
+            c.id === leftId ? { ...c, ...leftPatch } : c.id === rightId ? { ...c, ...rightPatch } : c,
+          ),
+        },
+      }),
+    );
+  }
+
+  function beginRoll(seam: number, e: React.PointerEvent) {
+    e.preventDefault();
+    e.stopPropagation();
+    const left = clips[seam];
+    const right = clips[seam + 1];
+    if (!left || !right) return;
+    rollRef.current = {
+      seam,
+      startX: e.clientX,
+      leftDur: left.duration,
+      rightDur: right.duration,
+      rightSource: right.sourceStart,
+    };
+    const move = (ev: PointerEvent) => {
+      const r = rollRef.current;
+      if (!r) return;
+      const dSecRaw = (ev.clientX - r.startX) / pxPerSec;
+      // 钳制：左右片段都至少保留 1s，滚动保持总时长不变
+      const dSec = Math.max(1 - r.leftDur, Math.min(r.rightDur - 1, dSecRaw));
+      const leftDur = Math.max(1, Math.round(r.leftDur + dSec));
+      const rightDur = Math.max(1, Math.round(r.rightDur - dSec));
+      r.last = {
+        leftDur,
+        rightDur,
+        rightSource: right.kind === "video" ? Math.max(0, r.rightSource + dSec) : 0,
+      };
+      setRollDraft({ seam, ...r.last });
+    };
+    const up = () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+      const r = rollRef.current;
+      rollRef.current = null;
+      setRollDraft(null);
+      if (r?.last) {
+        patchRoll(
+          left.id,
+          { duration: r.last.leftDur },
+          right.id,
+          right.kind === "video"
+            ? { duration: r.last.rightDur, sourceStart: r.last.rightSource }
+            : { duration: r.last.rightDur },
+        );
+      }
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+  }
+
+  function toggleSelect(id: string, additive: boolean) {
+    setSelection((prev) => {
+      const next = new Set(additive ? prev : []);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
     });
   }
 
-  function patchBgm(id: string, patch: Partial<EditorBgm>) {
+  function removeSelected() {
+    if (!selection.size) return;
+    const arr = timeline.tracks.V;
+    const removed = new Set<number>();
+    arr.forEach((c, i) => {
+      if (selection.has(c.id)) removed.add(i);
+    });
+    // 清理「被删片段前一个片段」的转场
+    const clearIds = new Set<string>();
+    arr.forEach((c, i) => {
+      if (removed.has(i) && i > 0 && !removed.has(i - 1)) clearIds.add(arr[i - 1].id);
+    });
+    const kept = arr.filter((c) => !selection.has(c.id));
+    const V = kept.map((c, i) =>
+      i === kept.length - 1 || clearIds.has(c.id) ? { ...c, transitionOut: undefined } : c,
+    );
+    persist(renumber({ ...timeline, tracks: { ...timeline.tracks, V } }));
+    setSelection(new Set());
+  }
+
+  function addBgm(asset: Asset) {
+    persist(
+      renumber({
+        ...timeline,
+        tracks: {
+          ...timeline.tracks,
+          A3: [
+            ...timeline.tracks.A3,
+            {
+              id: randomUUID(),
+              assetId: asset.id,
+              name: asset.name,
+              kind: "audio" as const,
+              trackId: "A3" as const,
+              startTime: 0,
+              duration: total || 1,
+              sourceStart: 0,
+              volume: 0.6,
+              loop: false,
+              fadeIn: 0,
+              fadeOut: 0,
+            },
+          ],
+        },
+      }),
+    );
+  }
+
+  function patchBgm(id: string, patch: Partial<TimelineClip>) {
     persist({
-      ...data,
-      bgm: data.bgm.map((b) => (b.id === id ? { ...b, ...patch } : b)),
+      ...timeline,
+      tracks: {
+        ...timeline.tracks,
+        A3: timeline.tracks.A3.map((b) => (b.id === id ? { ...b, ...patch } : b)),
+      },
     });
   }
 
   function removeBgm(id: string) {
-    persist({ ...data, bgm: data.bgm.filter((b) => b.id !== id) });
+    persist({
+      ...timeline,
+      tracks: { ...timeline.tracks, A3: timeline.tracks.A3.filter((b) => b.id !== id) },
+    });
   }
 
+  function zoomIn() {
+    setPxPerSec((p) => clamp(Math.round(p * 1.25), MIN_PX_PER_SEC, MAX_PX_PER_SEC));
+  }
+  function zoomOut() {
+    setPxPerSec((p) => clamp(Math.round(p / 1.25), MIN_PX_PER_SEC, MAX_PX_PER_SEC));
+  }
+  function fitView() {
+    const el = trackRef.current;
+    const avail = el ? el.clientWidth - LABEL_COL_W : 600;
+    setPxPerSec(clamp(avail / Math.max(1, total), MIN_PX_PER_SEC, MAX_PX_PER_SEC));
+  }
+
+  function onRulerSeek(e: React.PointerEvent<HTMLDivElement>) {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const raw = clamp(xToTime(e.clientX - rect.left, pxPerSec), 0, total);
+    // 吸附：优先片段边界（阈值 0.3s），否则吸附到 0.5s 网格
+    let best = snapTime(raw, 0.5);
+    let bestDist = Math.abs(raw - best);
+    for (const c of clips) {
+      for (const b of [c.startTime, c.startTime + c.duration]) {
+        const d = Math.abs(raw - b);
+        if (d < 0.3 && d < bestDist) {
+          best = b;
+          bestDist = d;
+        }
+      }
+    }
+    setPlayhead(best);
+  }
+
+  const safePlayhead = Math.min(playhead, total);
+
+  function clipAtPlayhead(): TimelineClip | undefined {
+    return clips.find(
+      (c) => safePlayhead >= c.startTime - 1e-6 && safePlayhead < c.startTime + c.duration - 1e-6,
+    );
+  }
+  const currentClip = clipAtPlayhead();
+  const previewOffset = currentClip ? safePlayhead - currentClip.startTime + currentClip.sourceStart : 0;
+
+  function addAudioClip(trackId: "A1" | "A2", asset: Asset) {
+    const parent = clipAtPlayhead();
+    const clip: TimelineClip = {
+      id: randomUUID(),
+      assetId: asset.id,
+      name: asset.name,
+      kind: "audio",
+      trackId,
+      startTime: parent ? parent.startTime : safePlayhead,
+      duration: parent
+        ? parent.duration
+        : clamp(Math.min(3, Math.max(1, total - safePlayhead)), 1, 600),
+      sourceStart: 0,
+      parentClipId: parent?.id,
+    };
+    persist({ ...timeline, tracks: { ...timeline.tracks, [trackId]: [...timeline.tracks[trackId], clip] } });
+  }
+
+  function removeAudioClip(trackId: "A1" | "A2", id: string) {
+    persist({
+      ...timeline,
+      tracks: { ...timeline.tracks, [trackId]: timeline.tracks[trackId].filter((c) => c.id !== id) },
+    });
+  }
+
+  // 本地导入：上传视频/图片/音频 → 按类型入轨（音频按 audioImportTrack 选择去向）
+  async function handleImportFiles(files: FileList | null) {
+    if (!files || files.length === 0) return;
+    setImporting(true);
+    setError("");
+    const added: Asset[] = [];
+    try {
+      for (const f of Array.from(files)) {
+        const fd = new FormData();
+        fd.append("file", f);
+        const res = await fetch("/api/assets", { method: "POST", body: fd });
+        const d = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(d.error || `上传失败：${f.name}`);
+        added.push(d.asset as Asset);
+      }
+      // 全部上传成功后一次性入轨（一条撤销记录）
+      let next = timeline;
+      for (const a of added) {
+        if (a.kind === "VIDEO" || a.kind === "IMAGE") {
+          next = {
+            ...next,
+            tracks: {
+              ...next.tracks,
+              V: [
+                ...next.tracks.V,
+                {
+                  id: randomUUID(),
+                  assetId: a.id,
+                  name: a.name,
+                  kind: a.kind === "VIDEO" ? "video" : "image",
+                  trackId: "V",
+                  startTime: 0,
+                  duration: 5,
+                  sourceStart: 0,
+                },
+              ],
+            },
+          };
+        } else if (a.kind === "AUDIO") {
+          const parent = clipAtPlayhead();
+          if (audioImportTrack === "A1" || audioImportTrack === "A2") {
+            const clip: TimelineClip = {
+              id: randomUUID(),
+              assetId: a.id,
+              name: a.name,
+              kind: "audio",
+              trackId: audioImportTrack,
+              startTime: parent ? parent.startTime : safePlayhead,
+              duration: parent
+                ? parent.duration
+                : clamp(Math.min(3, Math.max(1, total - safePlayhead)), 1, 600),
+              sourceStart: 0,
+              parentClipId: parent?.id,
+            };
+            next = {
+              ...next,
+              tracks: { ...next.tracks, [audioImportTrack]: [...next.tracks[audioImportTrack], clip] },
+            };
+          } else {
+            next = {
+              ...next,
+              tracks: {
+                ...next.tracks,
+                A3: [
+                  ...next.tracks.A3,
+                  {
+                    id: randomUUID(),
+                    assetId: a.id,
+                    name: a.name,
+                    kind: "audio",
+                    trackId: "A3",
+                    startTime: 0,
+                    duration: total || 1,
+                    sourceStart: 0,
+                    volume: 0.6,
+                    loop: false,
+                    fadeIn: 0,
+                    fadeOut: 0,
+                  },
+                ],
+              },
+            };
+          }
+        }
+      }
+      persist(renumber(next));
+      // 刷新素材选择器，让新上传素材立即可选
+      setAssets((prev) => {
+        const map = new Map(prev.map((x) => [x.id, x]));
+        for (const a of added) if (!map.has(a.id)) map.set(a.id, a);
+        return [...map.values()];
+      });
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "导入失败");
+    } finally {
+      setImporting(false);
+      if (fileInputRef.current) fileInputRef.current.value = "";
+    }
+  }
+
+  // 在播放头处把片段切成两段（硬切）。
+  function splitAtPlayhead() {
+    const t = safePlayhead;
+    const i = clips.findIndex((c) => t > c.startTime + 1e-6 && t < c.startTime + c.duration - 1e-6);
+    if (i < 0) {
+      setError("请先把播放头定位到片段内部，再分割");
+      return;
+    }
+    const c = clips[i];
+    const leftDur = Math.max(1, Math.round(t - c.startTime));
+    const rightDur = Math.max(1, Math.round(c.duration - leftDur));
+    if (leftDur < 1 || rightDur < 1) {
+      setError("片段太短，无法分割");
+      return;
+    }
+    const left: TimelineClip = { ...c, id: randomUUID(), duration: leftDur, transitionOut: undefined };
+    const right: TimelineClip = {
+      ...c,
+      id: randomUUID(),
+      duration: rightDur,
+      sourceStart: c.kind === "video" ? c.sourceStart + leftDur : 0,
+      subtitle: undefined,
+    };
+    // 同步切开对齐到该片段的 A1/A2 音频（右半段的音频 sourceStart 前进 leftDur）
+    const splitAudio = (track: TimelineClip[]): TimelineClip[] => {
+      const out: TimelineClip[] = [];
+      for (const a of track) {
+        if (a.parentClipId === c.id) {
+          out.push({ ...a, id: randomUUID(), duration: leftDur, parentClipId: left.id });
+          out.push({
+            ...a,
+            id: randomUUID(),
+            duration: rightDur,
+            sourceStart: a.sourceStart + leftDur,
+            parentClipId: right.id,
+          });
+        } else {
+          out.push(a);
+        }
+      }
+      return out;
+    };
+    const A1 = splitAudio(timeline.tracks.A1);
+    const A2 = splitAudio(timeline.tracks.A2);
+    const V = [...clips];
+    V.splice(i, 1, left, right);
+    persist(renumber({ ...timeline, tracks: { ...timeline.tracks, V, A1, A2 } }));
+    setError("");
+  }
+
+  // 面板级快捷键（输入框聚焦时不触发）
+  useEffect(() => {
+    function onKey(e: KeyboardEvent) {
+      const t = e.target as HTMLElement | null;
+      if (
+        t &&
+        (t.tagName === "INPUT" ||
+          t.tagName === "TEXTAREA" ||
+          t.tagName === "SELECT" ||
+          t.tagName === "BUTTON" ||
+          t.isContentEditable)
+      ) {
+        return;
+      }
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (e.key === "Delete" || e.key === "Backspace") {
+        if (selection.size) {
+          e.preventDefault();
+          e.stopPropagation();
+          removeSelected();
+        }
+      } else if (e.key.toLowerCase() === "s") {
+        e.preventDefault();
+        e.stopPropagation();
+        splitAtPlayhead();
+      } else if (e.key.toLowerCase() === "i") {
+        e.preventDefault();
+        e.stopPropagation();
+        setInPoint(safePlayhead);
+      } else if (e.key.toLowerCase() === "o") {
+        e.preventDefault();
+        e.stopPropagation();
+        setOutPoint(safePlayhead);
+      } else if (e.key === " ") {
+        e.preventDefault();
+        e.stopPropagation();
+        togglePlay();
+      } else if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        e.stopPropagation();
+        setPlayhead((p) => Math.max(0, Math.round((p - 1 / 24) * 1000) / 1000));
+      } else if (e.key === "ArrowRight") {
+        e.preventDefault();
+        e.stopPropagation();
+        setPlayhead((p) => Math.min(total, Math.round((p + 1 / 24) * 1000) / 1000));
+      }
+    }
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  });
+
+  // 播放头同步到 ref（供播放读取最新值）
+  useEffect(() => {
+    playheadRef.current = playhead;
+  }, [playhead]);
+
+  function stopPlayback() {
+    setPlaying(false);
+    playingClipRef.current = null;
+    previewVideoRef.current?.pause();
+  }
+
+  function togglePlay() {
+    if (playing) stopPlayback();
+    else setPlaying(true);
+  }
+
+  // 播放：视频片段原生播放（含音频），图片/空隙用 rAF 推进
+  useEffect(() => {
+    if (!playing) return;
+    const clip = currentClip;
+    if (clip?.kind === "video") {
+      playingClipRef.current = clip;
+      const v = previewVideoRef.current;
+      if (!v) return;
+      const start = () => {
+        try {
+          v.currentTime = previewOffset;
+        } catch {
+          // ignore
+        }
+        v.play().catch(() => setPlaying(false));
+      };
+      if (v.readyState >= 1) start();
+      else v.addEventListener("loadedmetadata", start, { once: true });
+      return () => v.removeEventListener("loadedmetadata", start);
+    }
+    // 图片 / 空隙：rAF 推进播放头
+    playingClipRef.current = null;
+    let raf = 0;
+    let last = performance.now();
+    const end = outPoint ?? total;
+    const startT = inPoint ?? 0;
+    const loop = inPoint !== null || outPoint !== null;
+    const step = (now: number) => {
+      const dt = (now - last) / 1000;
+      last = now;
+      let next = playheadRef.current + dt;
+      if (next >= end) {
+        if (loop) next = startT;
+        else {
+          next = end;
+          setPlaying(false);
+        }
+      }
+      playheadRef.current = next;
+      setPlayhead(next);
+      raf = requestAnimationFrame(step);
+    };
+    raf = requestAnimationFrame(step);
+    return () => cancelAnimationFrame(raf);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [playing, total, inPoint, outPoint, currentClip?.id, currentClip?.kind]);
+
+  // 视频 timeupdate → 同步播放头；片段播完停止
+  useEffect(() => {
+    const v = previewVideoRef.current;
+    if (!v || !playing) return;
+    const onTime = () => {
+      const clip = playingClipRef.current;
+      if (!clip || clip.kind !== "video") return;
+      const t = clip.startTime + (v.currentTime - clip.sourceStart);
+      if (t >= clip.startTime + clip.duration) {
+        setPlayhead(clip.startTime + clip.duration);
+        stopPlayback();
+        return;
+      }
+      playheadRef.current = t;
+      setPlayhead(t);
+    };
+    v.addEventListener("timeupdate", onTime);
+    return () => v.removeEventListener("timeupdate", onTime);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [playing, currentClip?.id]);
+
+  // 暂停时：拖动播放头 → 预览 seek
+  useEffect(() => {
+    const v = previewVideoRef.current;
+    if (!v || playing) return;
+    const apply = () => {
+      try {
+        v.currentTime = Math.max(0, previewOffset);
+      } catch {
+        // ignore
+      }
+    };
+    if (v.readyState >= 1) apply();
+    else v.addEventListener("loadedmetadata", apply, { once: true });
+    return () => v.removeEventListener("loadedmetadata", apply);
+  }, [previewOffset, currentClip?.id, playing]);
+
+  // 停止时暂停视频
+  useEffect(() => {
+    if (!playing) {
+      previewVideoRef.current?.pause();
+      playingClipRef.current = null;
+    }
+  }, [playing]);
+
   async function doExport() {
-    if (!data.clips.length) {
+    if (!clips.length) {
       setError("请先添加视频片段");
       return;
     }
@@ -145,27 +1017,55 @@ export function EditorNodePanel({
     setExportAssetId(null);
     setZipAssetId(null);
     try {
+      const rangeStart = inPoint ?? 0;
+      const rangeEnd = outPoint ?? total;
+      const exportClips = clips
+        .map((c) => trimClipToRange(c, rangeStart, rangeEnd))
+        .filter((c): c is TimelineClip => !!c);
+      if (!exportClips.length) {
+        setError("导出范围没有片段");
+        return;
+      }
+      const exportVoice = timeline.tracks.A1
+        .map((a) => trimClipToRange(a, rangeStart, rangeEnd))
+        .filter((a): a is TimelineClip => !!a);
+      const exportSfx = timeline.tracks.A2
+        .map((a) => trimClipToRange(a, rangeStart, rangeEnd))
+        .filter((a): a is TimelineClip => !!a);
       const res = await fetch("/api/export", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           title: (node.data.label as string) || "成片",
-          clips: data.clips.map((c) => ({
+          clips: exportClips.map((c) => ({
             kind: c.kind,
             assetId: c.assetId,
             duration: c.duration,
+            trimStart: c.sourceStart || undefined,
             subtitle: c.subtitle || undefined,
-            voiceAssetId: c.voiceAssetId || undefined,
-            sfxAssetId: c.sfxAssetId || undefined,
-            transition: c.transition,
+            transition: c.transitionOut?.type === "none" ? undefined : c.transitionOut?.type ?? "none",
+            transitionDuration: c.transitionOut?.type === "crossfade" ? c.transitionOut.duration : undefined,
           })),
-          bgm: data.bgm.map((b) => ({
+          voice: exportVoice.map((a) => ({
+            assetId: a.assetId,
+            startTime: a.startTime,
+            duration: a.duration,
+            sourceStart: a.sourceStart || undefined,
+          })),
+          sfx: exportSfx.map((a) => ({
+            assetId: a.assetId,
+            startTime: a.startTime,
+            duration: a.duration,
+            sourceStart: a.sourceStart || undefined,
+          })),
+          bgm: timeline.tracks.A3.map((b) => ({
             assetId: b.assetId,
             volume: b.volume,
             loop: b.loop,
             fadeIn: b.fadeIn || undefined,
             fadeOut: b.fadeOut || undefined,
           })),
+          burnSubtitle: !noSubtitle,
         }),
       });
       const d = await res.json();
@@ -174,6 +1074,8 @@ export function EditorNodePanel({
       const job = await pollJob(d.job.id);
       setExportAssetId(job.result?.mp4AssetId ?? null);
       setZipAssetId(job.result?.zipAssetId ?? null);
+      // 回写成片产物，让剪辑器节点的「video 输出口」可被下游消费/发布
+      onChange({ resultAssetId: job.result?.mp4AssetId ?? null });
     } catch (e) {
       setError(e instanceof Error ? e.message : "导出失败");
     } finally {
@@ -185,7 +1087,21 @@ export function EditorNodePanel({
   return (
     <div className="absolute inset-x-0 bottom-0 z-10 flex max-h-[72vh] flex-col border-t border-ink-200 bg-white shadow-soft">
       <div className="flex items-center justify-between border-b border-ink-200 px-4 py-2">
-        <span className="text-sm font-medium text-ink-800">剪辑器 · 多轨时间线</span>
+        <div className="flex items-center gap-2">
+          <input
+            value={label}
+            onChange={(e) => {
+              setLabel(e.target.value);
+              onChange({ label: e.target.value });
+            }}
+            placeholder="节点名称"
+            className="w-40 rounded-md border border-ink-200 bg-ink-50 px-2 py-1 text-sm font-medium text-ink-800 outline-none focus:border-brand"
+          />
+          <span className="text-xs text-ink-400">剪辑器 · 多轨时间线</span>
+          <span className={`text-xs ${saveError ? "text-red-600" : "text-ink-400"}`}>
+            {saving ? "保存中…" : saveError ? "保存失败" : "已保存"}
+          </span>
+        </div>
         <div className="flex items-center gap-2">
           {exportAssetId ? (
             <>
@@ -205,14 +1121,20 @@ export function EditorNodePanel({
               )}
             </>
           ) : (
-            <button
-              onClick={doExport}
-              disabled={exporting || !data.clips.length}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-brand px-3 py-1.5 text-xs font-medium text-white transition hover:bg-brand-600 disabled:opacity-50"
-            >
-              <Film className="h-3.5 w-3.5" />
-              {exporting ? "导出中…" : "导出成片"}
-            </button>
+            <>
+              <label className="flex items-center gap-1 text-xs text-ink-500">
+                <input type="checkbox" checked={noSubtitle} onChange={(e) => setNoSubtitle(e.target.checked)} />
+                去掉字幕
+              </label>
+              <button
+                onClick={doExport}
+                disabled={exporting || !clips.length}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-brand px-3 py-1.5 text-xs font-medium text-white transition hover:bg-brand-600 disabled:opacity-50"
+              >
+                <Film className="h-3.5 w-3.5" />
+                {exporting ? "导出中…" : "导出成片"}
+              </button>
+            </>
           )}
           <button onClick={onClose} className="text-ink-400 hover:text-ink-700">
             <X className="h-4 w-4" />
@@ -231,162 +1153,692 @@ export function EditorNodePanel({
         <div className="border-b border-ink-200 bg-red-50 px-4 py-2 text-sm text-red-600">{error}</div>
       )}
 
+      {clips.length > 0 && (
+        <div className="flex items-center gap-2 border-b border-ink-200 bg-ink-50 px-4 py-2">
+          <button
+            onClick={togglePlay}
+            className="inline-flex items-center gap-1 rounded-lg bg-ink-800 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-ink-900"
+            title="播放/暂停 (Space)"
+          >
+            {playing ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
+            {playing ? "暂停" : "播放"}
+          </button>
+          <div className="min-w-0 flex-1">
+            <ClipPreview clip={currentClip} videoRef={previewVideoRef} />
+          </div>
+        </div>
+      )}
+
       <div className="flex-1 overflow-auto p-4">
-        {/* 视频轨 V */}
-        <TrackLabel icon={<Film className="h-3.5 w-3.5" />} label="视频轨 V" />
-        <div className="space-y-2">
-          {data.clips.map((c, i) => (
-            <div key={c.id} className="flex items-center gap-2 rounded-lg border border-ink-200 bg-ink-50/50 p-2">
-              <span className="w-6 text-center text-xs text-ink-400">{i + 1}</span>
-              <span className="w-32 truncate text-sm text-ink-700">{c.name}</span>
-              <label className="flex items-center gap-1 text-xs text-ink-500">
-                时长
-                <input
-                  type="number"
-                  min={1}
-                  max={60}
-                  value={c.duration}
-                  onChange={(e) => patchClip(c.id, { duration: parseInt(e.target.value) || 5 })}
-                  className="w-14 rounded border border-ink-200 px-1 py-0.5 text-xs"
-                />
-              </label>
-              <select
-                value={c.transition}
-                onChange={(e) => patchClip(c.id, { transition: e.target.value as EditorClip["transition"] })}
-                className="rounded border border-ink-200 px-1 py-0.5 text-xs"
-              >
-                <option value="none">无转场</option>
-                <option value="fade">淡入淡出</option>
-                <option value="black">黑场</option>
-              </select>
-              <AudioPicker
-                label={<Mic className="h-3 w-3" />}
-                assets={audios}
-                value={c.voiceAssetId}
-                onChange={(v) => patchClip(c.id, { voiceAssetId: v })}
-              />
-              <AudioPicker
-                label={<Volume2 className="h-3 w-3" />}
-                assets={audios}
-                value={c.sfxAssetId}
-                onChange={(v) => patchClip(c.id, { sfxAssetId: v })}
-              />
-              <input
-                value={c.subtitle}
-                onChange={(e) => patchClip(c.id, { subtitle: e.target.value })}
-                placeholder="字幕"
-                className="w-28 rounded border border-ink-200 px-1.5 py-0.5 text-xs"
-              />
+        {/* 时间线工具栏 */}
+        <div className="mb-2 flex items-center justify-between">
+          <div className="text-xs text-ink-600">
+            <span className="font-mono tabular-nums">{formatTimecode(safePlayhead)}</span>
+            <span className="ml-3 text-ink-400">总长 {total.toFixed(1)}s</span>
+            <button
+              onClick={splitAtPlayhead}
+              disabled={!clips.length}
+              className="ml-3 inline-flex items-center gap-1 rounded border border-ink-200 px-2 py-1 text-ink-600 hover:bg-ink-50 disabled:opacity-40"
+              title="在播放头处分割片段"
+            >
+              <Scissors className="h-3 w-3" /> 分割
+            </button>
+            <button
+              onClick={removeSelected}
+              disabled={!selection.size}
+              className="ml-2 inline-flex items-center gap-1 rounded border border-ink-200 px-2 py-1 text-ink-600 hover:bg-red-50 hover:text-red-600 disabled:opacity-40"
+              title="删除所选片段"
+            >
+              <Trash2 className="h-3 w-3" /> 删除所选{selection.size ? ` (${selection.size})` : ""}
+            </button>
+            <button
+              onClick={() => setInPoint(safePlayhead)}
+              className="ml-2 rounded border border-emerald-200 px-2 py-1 text-emerald-600 hover:bg-emerald-50"
+              title="设入点 (I)"
+            >
+              入点
+            </button>
+            <button
+              onClick={() => setOutPoint(safePlayhead)}
+              className="ml-1 rounded border border-red-200 px-2 py-1 text-red-600 hover:bg-red-50"
+              title="设出点 (O)"
+            >
+              出点
+            </button>
+            {(inPoint != null || outPoint != null) && (
               <button
-                onClick={() => removeClip(c.id)}
-                className="rounded p-1 text-ink-400 hover:bg-red-50 hover:text-red-600"
-                title="删除"
+                onClick={() => {
+                  setInPoint(null);
+                  setOutPoint(null);
+                }}
+                className="ml-1 rounded border border-ink-200 px-2 py-1 text-ink-500 hover:bg-ink-50"
+                title="清除入出点"
               >
-                <Trash2 className="h-3.5 w-3.5" />
+                清除
               </button>
-            </div>
-          ))}
-          <AssetAdd label="添加片段" assets={videos} onAdd={addClip} />
+            )}
+            <span className="ml-3 inline-flex overflow-hidden rounded border border-ink-200">
+              <button
+                onClick={() => setEditMode("select")}
+                className={`px-2 py-1 ${editMode === "select" ? "bg-brand text-white" : "text-ink-600 hover:bg-ink-50"}`}
+                title="选择模式：拖拽移动/裁剪（裁剪会波纹移动后续片段）"
+              >
+                选择
+              </button>
+              <button
+                onClick={() => setEditMode("roll")}
+                className={`px-2 py-1 ${editMode === "roll" ? "bg-brand text-white" : "text-ink-600 hover:bg-ink-50"}`}
+                title="滚动裁剪：拖动片段接缝，调整前后两段"
+              >
+                滚动
+              </button>
+            </span>
+          </div>
+          <div className="flex items-center gap-1">
+            <button
+              onClick={undoEdit}
+              disabled={historyIdxRef.current <= 0}
+              className="rounded p-1 text-ink-500 hover:bg-ink-100 disabled:opacity-30"
+              title="撤销（面板内）"
+            >
+              <Undo2 className="h-4 w-4" />
+            </button>
+            <button
+              onClick={redoEdit}
+              disabled={historyIdxRef.current >= historyRef.current.length - 1}
+              className="rounded p-1 text-ink-500 hover:bg-ink-100 disabled:opacity-30"
+              title="重做（面板内）"
+            >
+              <Redo2 className="h-4 w-4" />
+            </button>
+            <button onClick={zoomOut} className="rounded p-1 text-ink-500 hover:bg-ink-100" title="缩小">
+              <ZoomOut className="h-4 w-4" />
+            </button>
+            <span className="w-12 text-center text-xs tabular-nums text-ink-500">{Math.round(pxPerSec)}px/s</span>
+            <button onClick={zoomIn} className="rounded p-1 text-ink-500 hover:bg-ink-100" title="放大">
+              <ZoomIn className="h-4 w-4" />
+            </button>
+            <button onClick={fitView} className="rounded p-1 text-ink-500 hover:bg-ink-100" title="适应宽度">
+              <Maximize2 className="h-4 w-4" />
+            </button>
+          </div>
         </div>
 
-        {/* BGM 轨 A2 */}
-        <div className="mt-4">
-          <TrackLabel icon={<Music className="h-3.5 w-3.5" />} label="BGM 轨 A2" />
-          <div className="space-y-2">
-            {data.bgm.map((b) => (
-              <div key={b.id} className="flex items-center gap-2 rounded-lg border border-ink-200 bg-ink-50/50 p-2">
-                <span className="w-32 truncate text-sm text-ink-700">{b.name}</span>
-                <label className="flex items-center gap-1 text-xs text-ink-500">
-                  音量
-                  <input
-                    type="number"
-                    min={0}
-                    max={1}
-                    step={0.1}
-                    value={b.volume}
-                    onChange={(e) => patchBgm(b.id, { volume: parseFloat(e.target.value) || 0.6 })}
-                    className="w-14 rounded border border-ink-200 px-1 py-0.5 text-xs"
-                  />
-                </label>
-                <label className="flex items-center gap-1 text-xs text-ink-500">
-                  <input type="checkbox" checked={b.loop} onChange={(e) => patchBgm(b.id, { loop: e.target.checked })} />
-                  循环
-                </label>
-                <label className="flex items-center gap-1 text-xs text-ink-500">
-                  淡入
-                  <input
-                    type="number"
-                    min={0}
-                    max={60}
-                    value={b.fadeIn}
-                    onChange={(e) => patchBgm(b.id, { fadeIn: parseFloat(e.target.value) || 0 })}
-                    className="w-12 rounded border border-ink-200 px-1 py-0.5 text-xs"
-                  />
-                </label>
-                <label className="flex items-center gap-1 text-xs text-ink-500">
-                  淡出
-                  <input
-                    type="number"
-                    min={0}
-                    max={60}
-                    value={b.fadeOut}
-                    onChange={(e) => patchBgm(b.id, { fadeOut: parseFloat(e.target.value) || 0 })}
-                    className="w-12 rounded border border-ink-200 px-1 py-0.5 text-xs"
-                  />
-                </label>
-                <button
-                  onClick={() => removeBgm(b.id)}
-                  className="rounded p-1 text-ink-400 hover:bg-red-50 hover:text-red-600"
-                  title="删除"
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                </button>
+        <div ref={trackRef} className="overflow-x-auto rounded-lg border border-ink-200">
+          <div className="min-w-max">
+            {/* 时间标尺 */}
+            <div className="flex">
+              <div className="shrink-0 border-r border-ink-100" style={{ width: LABEL_COL_W }} />
+              <Ruler
+                total={total}
+                pxPerSec={pxPerSec}
+                playhead={safePlayhead}
+                inPoint={inPoint}
+                outPoint={outPoint}
+                onSeek={onRulerSeek}
+              />
+            </div>
+
+            {/* 视频轨 V */}
+            <div className="flex border-t border-ink-100">
+              <div
+                className="flex shrink-0 items-center gap-1.5 border-r border-ink-100 p-2 text-xs font-medium text-ink-500"
+                style={{ width: LABEL_COL_W }}
+              >
+                <span className="h-2 w-2 rounded-full bg-brand" />
+                <Film className="h-3.5 w-3.5" /> V 视频轨
               </div>
-            ))}
-            <AssetAdd label="添加 BGM" assets={audios} onAdd={addBgm} />
+              <div className="relative flex items-start" style={{ minWidth: total * pxPerSec }}>
+                {clips.length === 0 ? (
+                  <div className="flex h-20 items-center px-3 text-xs text-ink-400">
+                    将视频/图片节点连到剪辑器，或从下方选择素材添加片段
+                  </div>
+                ) : (
+                  displayClips.map((c, i) => (
+                    <ClipBlock
+                      key={c.id}
+                      clip={c}
+                      index={i}
+                      count={displayClips.length}
+                      pxPerSec={pxPerSec}
+                      dragging={dragIndex === i}
+                      dropTarget={dropIndex === i && dragIndex !== null && dragIndex !== i}
+                      selected={selection.has(c.id)}
+                      rollMode={editMode === "roll"}
+                      onPatch={(patch) => patchClip(c.id, patch)}
+                      onRemove={() => removeClip(c.id)}
+                      onMove={(to) => moveClip(i, to)}
+                      onSelect={(additive) => toggleSelect(c.id, additive)}
+                      onDragStart={() => setDragIndex(i)}
+                      onDragEnterTarget={() => setDropIndex(i)}
+                      onDropAt={() => {
+                        if (dragIndex !== null && dragIndex !== i) moveClip(dragIndex, i);
+                        setDragIndex(null);
+                        setDropIndex(null);
+                      }}
+                      onDragEnd={() => {
+                        setDragIndex(null);
+                        setDropIndex(null);
+                      }}
+                    />
+                  ))
+                )}
+                {editMode === "roll" &&
+                  clips.length > 1 &&
+                  seamPositions.map((x, i) => (
+                    <div
+                      key={`seam-${i}`}
+                      className="absolute top-0 z-10 h-full w-4 -translate-x-1/2 cursor-col-resize"
+                      style={{ left: x }}
+                      onPointerDown={(e) => beginRoll(i, e)}
+                      title="拖动接缝（滚动裁剪）"
+                    >
+                      <div className="mx-auto h-full w-0.5 bg-brand/60 hover:bg-brand" />
+                    </div>
+                  ))}
+              </div>
+            </div>
+
+            {/* 对白轨 A1 */}
+            <AudioTrackRow
+              icon={<Mic className="h-3.5 w-3.5" />}
+              label="A1 对白"
+              clips={timeline.tracks.A1}
+              total={total}
+              pxPerSec={pxPerSec}
+              accent="emerald"
+              onRemove={(id) => removeAudioClip("A1", id)}
+            />
+            {/* 音效轨 A2 */}
+            <AudioTrackRow
+              icon={<Volume2 className="h-3.5 w-3.5" />}
+              label="A2 音效"
+              clips={timeline.tracks.A2}
+              total={total}
+              pxPerSec={pxPerSec}
+              accent="amber"
+              onRemove={(id) => removeAudioClip("A2", id)}
+            />
+
+            {/* BGM 轨 A3 */}
+            <div className="flex border-t border-ink-100">
+              <div
+                className="flex shrink-0 items-center gap-1.5 border-r border-ink-100 p-2 text-xs font-medium text-ink-500"
+                style={{ width: LABEL_COL_W }}
+              >
+                <span className="h-2 w-2 rounded-full bg-violet-400" />
+                <Music className="h-3.5 w-3.5" /> A3 BGM
+              </div>
+              <div className="flex-1 p-2">
+                {timeline.tracks.A3.length === 0 ? (
+                  <div className="py-2 text-xs text-ink-400">音频节点连到剪辑器会自动导入到这里，或从下方添加 BGM</div>
+                ) : (
+                  <div className="space-y-2">
+                    {timeline.tracks.A3.map((b) => (
+                      <div key={b.id} className="rounded-lg border border-violet-200 bg-violet-50 p-2">
+                        <div className="flex items-center gap-2">
+                          <span className="w-32 truncate text-sm text-ink-700">{b.name}</span>
+                        <label className="flex items-center gap-1 text-xs text-ink-500">
+                          音量
+                          <input
+                            type="number"
+                            min={0}
+                            max={1}
+                            step={0.1}
+                            value={b.volume ?? 0.6}
+                            onChange={(e) => patchBgm(b.id, { volume: parseFloat(e.target.value) || 0.6 })}
+                            className="w-14 rounded border border-ink-200 px-1 py-0.5 text-xs"
+                          />
+                        </label>
+                        <label className="flex items-center gap-1 text-xs text-ink-500">
+                          <input type="checkbox" checked={!!b.loop} onChange={(e) => patchBgm(b.id, { loop: e.target.checked })} />
+                          循环
+                        </label>
+                        <label className="flex items-center gap-1 text-xs text-ink-500">
+                          淡入
+                          <input
+                            type="number"
+                            min={0}
+                            max={60}
+                            value={b.fadeIn ?? 0}
+                            onChange={(e) => patchBgm(b.id, { fadeIn: parseFloat(e.target.value) || 0 })}
+                            className="w-12 rounded border border-ink-200 px-1 py-0.5 text-xs"
+                          />
+                        </label>
+                        <label className="flex items-center gap-1 text-xs text-ink-500">
+                          淡出
+                          <input
+                            type="number"
+                            min={0}
+                            max={60}
+                            value={b.fadeOut ?? 0}
+                            onChange={(e) => patchBgm(b.id, { fadeOut: parseFloat(e.target.value) || 0 })}
+                            className="w-12 rounded border border-ink-200 px-1 py-0.5 text-xs"
+                          />
+                        </label>
+                        <button
+                          onClick={() => removeBgm(b.id)}
+                          className="rounded p-1 text-ink-400 hover:bg-red-50 hover:text-red-600"
+                          title="删除"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                        </div>
+                        <div className="mt-1.5 h-6 w-full text-violet-500/50">
+                          <Waveform assetId={b.assetId} height={24} />
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                <AssetAdd label="添加 BGM" assets={audios} onAdd={addBgm} />
+              </div>
+            </div>
           </div>
+        </div>
+
+        <div className="grid grid-cols-1 gap-2">
+          <div className="mt-1 flex items-center gap-2">
+            <input
+              ref={fileInputRef}
+              type="file"
+              multiple
+              accept=".mp4,.jpg,.jpeg,.png,.webp,.mp3"
+              className="hidden"
+              onChange={(e) => void handleImportFiles(e.target.files)}
+            />
+            <button
+              onClick={() => fileInputRef.current?.click()}
+              disabled={importing}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-ink-200 px-3 py-1 text-xs text-ink-700 hover:bg-ink-50 disabled:opacity-50"
+            >
+              <Upload className="h-3.5 w-3.5" /> {importing ? "导入中…" : "导入本地素材"}
+            </button>
+            <select
+              value={audioImportTrack}
+              onChange={(e) => setAudioImportTrack(e.target.value as "A1" | "A2" | "A3")}
+              className="rounded border border-ink-200 px-2 py-1 text-xs"
+              title="音频导入到的轨道"
+            >
+              <option value="A3">音频 → BGM</option>
+              <option value="A1">音频 → 对白</option>
+              <option value="A2">音频 → 音效</option>
+            </select>
+            <span className="text-xs text-ink-400">视频/图片自动进视频轨</span>
+          </div>
+          <AssetAdd label="添加片段 (V)" assets={videos} onAdd={addClip} />
+          <AssetAdd label="添加对白 (A1)" assets={audios} onAdd={(a) => addAudioClip("A1", a)} />
+          <AssetAdd label="添加音效 (A2)" assets={audios} onAdd={(a) => addAudioClip("A2", a)} />
         </div>
       </div>
     </div>
   );
 }
 
-function TrackLabel({ icon, label }: { icon: React.ReactNode; label: string }) {
+function ClipPreview({
+  clip,
+  videoRef,
+}: {
+  clip: TimelineClip | undefined;
+  videoRef: React.RefObject<HTMLVideoElement | null>;
+}) {
+  if (!clip) {
+    return (
+      <div className="flex h-24 items-center justify-center rounded bg-ink-900 text-xs text-ink-400">
+        将播放头移到片段上预览
+      </div>
+    );
+  }
+  if (clip.kind === "image") {
+    return (
+      <div className="flex h-24 items-center justify-center rounded bg-ink-900">
+        {/* eslint-disable-next-line @next/next/no-img-element */}
+        <img src={`/api/files/${clip.assetId}`} className="h-full object-contain" alt="" />
+      </div>
+    );
+  }
   return (
-    <div className="mb-1.5 flex items-center gap-1.5 text-xs font-medium text-ink-500">
-      {icon}
-      {label}
+    <div className="flex h-24 items-center justify-center rounded bg-ink-900">
+      {/* eslint-disable-next-line jsx-a11y/media-has-caption */}
+      <video
+        key={clip.assetId}
+        ref={videoRef}
+        src={`/api/files/${clip.assetId}`}
+        className="h-full object-contain"
+        playsInline
+        preload="auto"
+      />
     </div>
   );
 }
 
-function AudioPicker({
+function AudioTrackRow({
+  icon,
   label,
-  assets,
-  value,
-  onChange,
+  clips,
+  total,
+  pxPerSec,
+  accent,
+  onRemove,
 }: {
-  label: React.ReactNode;
-  assets: Asset[];
-  value?: string;
-  onChange: (v: string | undefined) => void;
+  icon: React.ReactNode;
+  label: string;
+  clips: TimelineClip[];
+  total: number;
+  pxPerSec: number;
+  accent: "emerald" | "amber";
+  onRemove: (id: string) => void;
 }) {
+  const borderClass = accent === "emerald" ? "border-emerald-200 bg-emerald-50" : "border-amber-200 bg-amber-50";
   return (
-    <span className="flex items-center gap-1 text-ink-400" title="选择音频">
-      {label}
-      <select
-        value={value ?? ""}
-        onChange={(e) => onChange(e.target.value || undefined)}
-        className="max-w-[90px] rounded border border-ink-200 px-1 py-0.5 text-[10px]"
+    <div className="flex border-t border-ink-100">
+      <div
+        className="flex shrink-0 items-center gap-1.5 border-r border-ink-100 p-2 text-xs font-medium text-ink-500"
+        style={{ width: LABEL_COL_W }}
       >
-        <option value="">—</option>
-        {assets.map((a) => (
-          <option key={a.id} value={a.id}>
-            {a.name}
-          </option>
+        <span className={`h-2 w-2 rounded-full ${accent === "emerald" ? "bg-emerald-400" : "bg-amber-400"}`} />
+        {icon} {label}
+      </div>
+      <div className="relative h-10 flex-1" style={{ minWidth: total * pxPerSec }}>
+        {clips.map((a) => (
+          <div
+            key={a.id}
+            className={`absolute top-1 overflow-hidden rounded border ${borderClass}`}
+            style={{ left: a.startTime * pxPerSec, width: Math.max(40, a.duration * pxPerSec) }}
+          >
+            <div className="flex h-5 items-center gap-1 px-1.5">
+              <span className="truncate text-[10px] text-ink-700" title={a.name}>
+                {a.name}
+              </span>
+              <span className="ml-auto shrink-0 text-[9px] text-ink-400">{a.duration.toFixed(1)}s</span>
+              <button onClick={() => onRemove(a.id)} className="shrink-0 text-ink-400 hover:text-red-600" title="删除">
+                ×
+              </button>
+            </div>
+            <div className={`h-3 w-full ${accent === "emerald" ? "text-emerald-500/60" : "text-amber-500/60"}`}>
+              <Waveform assetId={a.assetId} width={Math.max(40, a.duration * pxPerSec)} height={12} />
+            </div>
+          </div>
         ))}
-      </select>
-    </span>
+      </div>
+    </div>
+  );
+}
+
+function Ruler({
+  total,
+  pxPerSec,
+  playhead,
+  inPoint,
+  outPoint,
+  onSeek,
+}: {
+  total: number;
+  pxPerSec: number;
+  playhead: number;
+  inPoint?: number | null;
+  outPoint?: number | null;
+  onSeek: (e: React.PointerEvent<HTMLDivElement>) => void;
+}) {
+  // 保证相邻大刻度间距 >= 48px
+  const step = Math.max(1, Math.ceil(48 / pxPerSec));
+  const ticks: number[] = [];
+  for (let t = 0; t <= total + 0.0001; t += step) ticks.push(Math.round(t * 100) / 100);
+  const width = Math.max(total * pxPerSec, 0);
+  return (
+    <div
+      className="relative h-6 cursor-pointer select-none bg-ink-50"
+      style={{ width }}
+      onPointerDown={onSeek}
+    >
+      {ticks.map((t) => (
+        <div
+          key={t}
+          className="absolute top-0 h-full border-l border-ink-200"
+          style={{ left: t * pxPerSec }}
+        >
+          <span className="absolute left-1 top-0.5 text-[9px] tabular-nums text-ink-400">
+            {t >= 60 ? `${Math.floor(t / 60)}:${String(Math.round(t % 60)).padStart(2, "0")}` : `${t}s`}
+          </span>
+        </div>
+      ))}
+      {inPoint != null && outPoint != null && outPoint > inPoint && (
+        <div
+          className="absolute top-0 h-full bg-brand/10"
+          style={{ left: inPoint * pxPerSec, width: (outPoint - inPoint) * pxPerSec }}
+        />
+      )}
+      {inPoint != null && (
+        <div className="absolute top-0 h-full w-px bg-emerald-500" style={{ left: inPoint * pxPerSec }} title="入点 (I)" />
+      )}
+      {outPoint != null && (
+        <div className="absolute top-0 h-full w-px bg-red-500" style={{ left: outPoint * pxPerSec }} title="出点 (O)" />
+      )}
+      <div
+        className="absolute top-0 h-full w-px bg-brand"
+        style={{ left: playhead * pxPerSec }}
+        title="播放头"
+      />
+    </div>
+  );
+}
+
+function ClipBlock({
+  clip,
+  index,
+  count,
+  pxPerSec,
+  dragging,
+  dropTarget,
+  selected,
+  rollMode,
+  onPatch,
+  onRemove,
+  onMove,
+  onSelect,
+  onDragStart,
+  onDragEnterTarget,
+  onDropAt,
+  onDragEnd,
+}: {
+  clip: TimelineClip;
+  index: number;
+  count: number;
+  pxPerSec: number;
+  dragging: boolean;
+  dropTarget: boolean;
+  selected: boolean;
+  rollMode: boolean;
+  onPatch: (patch: Partial<TimelineClip>) => void;
+  onRemove: () => void;
+  onMove: (to: number) => void;
+  onSelect: (additive: boolean) => void;
+  onDragStart: () => void;
+  onDragEnterTarget: () => void;
+  onDropAt: () => void;
+  onDragEnd: () => void;
+}) {
+  // 拖拽裁剪期间只更新本地草稿，手势结束才写回一次（避免每次 pointermove 都触发撤销/保存）
+  const [trimDraft, setTrimDraft] = useState<{ trimStart: number; duration: number } | null>(null);
+  const shownTrimStart = trimDraft?.trimStart ?? clip.sourceStart;
+  const shownDuration = trimDraft?.duration ?? clip.duration;
+  const width = Math.max(24, Math.round(shownDuration * pxPerSec));
+  const startXRef = useRef(0);
+  const startTrimRef = useRef(0);
+  const startDurRef = useRef(0);
+  const draftRef = useRef<{ trimStart: number; duration: number } | null>(null);
+
+  function beginTrim(e: React.PointerEvent, side: "left" | "right") {
+    e.preventDefault();
+    e.stopPropagation();
+    startXRef.current = e.clientX;
+    startTrimRef.current = clip.sourceStart;
+    startDurRef.current = clip.duration;
+    draftRef.current = null;
+    const move = (ev: PointerEvent) => {
+      const dSec = (ev.clientX - startXRef.current) / pxPerSec;
+      if (side === "left") {
+        if (clip.kind === "video") {
+          const trim = Math.max(0, Math.round(startTrimRef.current + dSec));
+          const dur = Math.max(1, Math.round(startDurRef.current - (trim - startTrimRef.current)));
+          draftRef.current = { trimStart: trim, duration: dur };
+        } else {
+          draftRef.current = { trimStart: clip.sourceStart, duration: Math.max(1, Math.round(startDurRef.current - dSec)) };
+        }
+      } else {
+        draftRef.current = { trimStart: clip.sourceStart, duration: Math.max(1, Math.round(startDurRef.current + dSec)) };
+      }
+      setTrimDraft(draftRef.current);
+    };
+    const up = () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+      if (draftRef.current) onPatch(draftRef.current);
+      draftRef.current = null;
+      setTrimDraft(null);
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+  }
+
+  return (
+    <div
+      draggable
+      onDragStart={(e) => {
+        e.dataTransfer.effectAllowed = "move";
+        onDragStart();
+      }}
+      onDragOver={(e) => e.preventDefault()}
+      onDragEnter={onDragEnterTarget}
+      onDrop={(e) => {
+        e.preventDefault();
+        onDropAt();
+      }}
+      onDragEnd={onDragEnd}
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onSelect(e.shiftKey);
+      }}
+      className={`relative shrink-0 select-none overflow-hidden rounded-lg border bg-white p-2 shadow-sm transition ${
+        selected
+          ? "border-brand ring-2 ring-brand"
+          : dropTarget
+            ? "border-brand border-l-4"
+            : dragging
+              ? "border-brand opacity-60"
+              : "border-ink-200"
+      }`}
+      style={{ width }}
+    >
+      <div className="mb-1 flex items-center justify-between gap-1">
+        <span className="truncate text-xs font-medium text-ink-700" title={clip.name}>
+          {index + 1}. {clip.name}
+        </span>
+        <div className="flex items-center gap-0.5">
+          <button
+            disabled={index === 0}
+            onClick={() => onMove(index - 1)}
+            className="rounded p-0.5 text-ink-400 hover:bg-ink-100 disabled:opacity-30"
+            title="前移"
+          >
+            <ArrowUp className="h-3 w-3" />
+          </button>
+          <button
+            disabled={index === count - 1}
+            onClick={() => onMove(index + 1)}
+            className="rounded p-0.5 text-ink-400 hover:bg-ink-100 disabled:opacity-30"
+            title="后移"
+          >
+            <ArrowDown className="h-3 w-3" />
+          </button>
+          <button onClick={onRemove} className="rounded p-0.5 text-ink-400 hover:bg-red-50 hover:text-red-600" title="删除">
+            <Trash2 className="h-3 w-3" />
+          </button>
+        </div>
+      </div>
+
+      {clip.kind === "image" ? (
+        <div className="mb-1 h-12 w-full overflow-hidden rounded bg-ink-100">
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img src={`/api/files/${clip.assetId}`} alt="" className="h-full w-full object-cover" />
+        </div>
+      ) : (
+        <div className="mb-1 h-12 w-full overflow-hidden rounded bg-ink-900/80">
+          {/* eslint-disable-next-line jsx-a11y/media-has-caption */}
+          <video
+            src={`/api/files/${clip.assetId}`}
+            className="pointer-events-none h-full w-full object-cover"
+            muted
+            playsInline
+            preload="metadata"
+          />
+        </div>
+      )}
+
+      <div className="relative h-6 rounded bg-brand-100/70">
+        <div className="absolute inset-x-0 top-0 flex h-full items-center justify-center text-[10px] text-brand-700">
+          {shownDuration}s{clip.kind === "video" && shownTrimStart > 0 ? `（${shownTrimStart}s 起）` : ""}
+        </div>
+        {!rollMode && (
+          <>
+            <div
+              onPointerDown={(e) => beginTrim(e, "left")}
+              className="absolute left-0 top-0 h-full w-2 cursor-ew-resize rounded-l bg-brand-300/70 hover:bg-brand-400"
+              title="拖拽裁剪起点"
+            />
+            <div
+              onPointerDown={(e) => beginTrim(e, "right")}
+              className="absolute right-0 top-0 h-full w-2 cursor-ew-resize rounded-r bg-brand-300/70 hover:bg-brand-400"
+              title="拖拽裁剪时长"
+            />
+          </>
+        )}
+      </div>
+
+      <div className="mt-1 flex items-center gap-1">
+        <select
+          value={clip.transitionOut?.type ?? "none"}
+          onChange={(e) => {
+            const type = e.target.value as "none" | "fade" | "black" | "crossfade";
+            onPatch({
+              transitionOut:
+                type === "none"
+                  ? undefined
+                  : { type, duration: type === "crossfade" ? clip.transitionOut?.duration ?? 0.5 : 0.3 },
+            });
+          }}
+          className="w-full rounded border border-ink-200 px-1 py-0.5 text-[10px]"
+        >
+          <option value="none">无转场</option>
+          <option value="fade">淡入淡出</option>
+          <option value="black">黑场</option>
+          <option value="crossfade">交叉溶解</option>
+        </select>
+        {clip.transitionOut?.type === "crossfade" && (
+          <input
+            type="number"
+            min={0.1}
+            max={5}
+            step={0.1}
+            value={clip.transitionOut.duration}
+            onChange={(e) =>
+              onPatch({
+                transitionOut: { type: "crossfade", duration: Math.max(0.1, parseFloat(e.target.value) || 0.5) },
+              })
+            }
+            className="w-12 rounded border border-ink-200 px-1 py-0.5 text-[10px]"
+            title="转场时长（秒）"
+          />
+        )}
+      </div>
+      <div className="mt-1 flex items-center gap-1">
+        <input
+          value={clip.subtitle ?? ""}
+          onChange={(e) => onPatch({ subtitle: e.target.value })}
+          placeholder="字幕"
+          className="w-full rounded border border-ink-200 px-1.5 py-0.5 text-[10px]"
+        />
+      </div>
+    </div>
   );
 }
 
@@ -401,7 +1853,7 @@ function AssetAdd({
 }) {
   const [selected, setSelected] = useState("");
   return (
-    <div className="flex items-center gap-2">
+    <div className="mt-2 flex items-center gap-2">
       <select
         value={selected}
         onChange={(e) => setSelected(e.target.value)}

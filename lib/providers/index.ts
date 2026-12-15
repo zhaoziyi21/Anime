@@ -1,6 +1,6 @@
 import { getModel } from "@/lib/models.config";
 import type { JobType, Payload, GenerationResult } from "./types";
-import { mockText, mockImage, mockVideo, mockAudio } from "./mock";
+import { mockText, mockImage, mockVideo, mockAudio, mockVision } from "./mock";
 import { deepseekText } from "./deepseek";
 import { qwenText, qwenImage, qwenVideo, qwenAudio } from "./qwen";
 import { moonshotText } from "./moonshot";
@@ -20,7 +20,7 @@ import {
 } from "./minimax";
 import { klingImage, klingVideo } from "./kling";
 import { viduVideo } from "./vidu";
-import { gatewayText, gatewayImage } from "./gateway";
+import { gatewayText, gatewayImage, gatewayVision } from "./gateway";
 
 // 按模型 + 任务类型分发到具体 provider。
 export async function runProvider(
@@ -79,6 +79,8 @@ function runMock(type: JobType, payload: Payload): Promise<GenerationResult> {
       return mockVideo(payload as Parameters<typeof mockVideo>[0]);
     case "AUDIO":
       return mockAudio(payload as Parameters<typeof mockAudio>[0]);
+    case "VISION":
+      return mockVision(payload as Parameters<typeof mockVision>[0]);
   }
 }
 
@@ -93,6 +95,8 @@ function runGateway(
       return gatewayText(modelId, payload as Parameters<typeof gatewayText>[1]);
     case "IMAGE":
       return gatewayImage(modelId, payload as Parameters<typeof gatewayImage>[1]);
+    case "VISION":
+      return gatewayVision(modelId, payload as Parameters<typeof gatewayVision>[1]);
     default:
       throw new Error(`网关模型 ${modelId} 暂不支持该任务类型（${type}）`);
   }

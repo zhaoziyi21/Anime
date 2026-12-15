@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import { Heart, Download, Eye } from "lucide-react";
+import { WorkDetailDialog } from "./WorkDetailDialog";
 
 type Work = {
   id: string;
@@ -20,6 +21,7 @@ export function PlazaClient() {
   const [sort, setSort] = useState<"hot" | "latest">("hot");
   const [favs, setFavs] = useState<Record<string, boolean>>({});
   const [authed, setAuthed] = useState(false);
+  const [detailId, setDetailId] = useState<string | null>(null);
 
   useEffect(() => {
     fetch("/api/me")
@@ -44,6 +46,8 @@ export function PlazaClient() {
         .then((d) => setWorks(d.works ?? []));
     }
   }
+
+  const detail = detailId ? works.find((w) => w.id === detailId) : undefined;
 
   return (
     <section>
@@ -80,7 +84,7 @@ export function PlazaClient() {
                 {w.coverAssetId ? (
                   // eslint-disable-next-line @next/next/no-img-element
                   <img
-                    src={`/api/files/${w.coverAssetId}`}
+                    src={`/api/works/${w.id}/media?field=cover`}
                     alt={w.title}
                     className="h-full w-full object-cover"
                   />
@@ -106,10 +110,16 @@ export function PlazaClient() {
                       {w._count.favorites}
                     </Link>
                   )}
+                  <button
+                    onClick={() => setDetailId(w.id)}
+                    className="flex items-center gap-1 hover:text-brand"
+                  >
+                    <Eye className="h-3.5 w-3.5" /> 详情
+                  </button>
                   {w.mp4AssetId &&
                     (authed ? (
                       <a
-                        href={`/api/assets/${w.mp4AssetId}/download`}
+                        href={`/api/works/${w.id}/media?field=mp4&download=1`}
                         className="flex items-center gap-1 hover:text-brand"
                       >
                         <Download className="h-3.5 w-3.5" /> 下载
@@ -124,6 +134,25 @@ export function PlazaClient() {
             </div>
           ))}
         </div>
+      )}
+
+      {detail && (
+        <WorkDetailDialog
+          work={{
+            id: detail.id,
+            title: detail.title,
+            description: detail.description,
+            coverAssetId: detail.coverAssetId,
+            mp4AssetId: detail.mp4AssetId,
+            createdAt: detail.createdAt,
+            author: detail.user.account,
+            favorites: detail._count.favorites,
+            favorited: !!favs[detail.id],
+          }}
+          showFavorite={authed}
+          onClose={() => setDetailId(null)}
+          onToggleFavorite={() => toggleFav(detail.id)}
+        />
       )}
     </section>
   );

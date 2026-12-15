@@ -12,7 +12,10 @@ import {
   AudioLines,
   FileText,
   X,
+  Pencil,
+  Maximize2,
 } from "lucide-react";
+import { MediaLightbox, type MediaPreviewItem } from "@/components/MediaLightbox";
 
 type Category = { id: string; name: string };
 type Asset = {
@@ -20,6 +23,7 @@ type Asset = {
   name: string;
   mimeType: string;
   kind: "IMAGE" | "VIDEO" | "AUDIO" | "TEXT";
+  ext: string;
   size: number;
   createdAt: string;
   categories: { category: Category }[];
@@ -33,10 +37,23 @@ const KINDS = [
   { value: "TEXT", label: "文本" },
 ];
 
+const KIND_LABEL: Record<Asset["kind"], string> = {
+  IMAGE: "图片",
+  VIDEO: "视频",
+  AUDIO: "音频",
+  TEXT: "文本",
+};
+
 function fmtSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+}
+
+function fmtDate(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString("zh-CN", { hour12: false });
 }
 
 function KindIcon({ kind }: { kind: Asset["kind"] }) {
@@ -55,6 +72,7 @@ export function AssetsClient() {
   const [loading, setLoading] = useState(true);
   const [uploadOpen, setUploadOpen] = useState(false);
   const [newCat, setNewCat] = useState("");
+  const [detail, setDetail] = useState<Asset | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
 
   const loadCategories = useCallback(async () => {
@@ -105,7 +123,10 @@ export function AssetsClient() {
   async function doDelete(id: string) {
     if (!confirm("确定删除该资产？")) return;
     const res = await fetch(`/api/assets/${id}`, { method: "DELETE" });
-    if (res.ok) await loadAssets();
+    if (res.ok) {
+      setDetail(null);
+      await loadAssets();
+    }
   }
 
   return (
@@ -192,7 +213,9 @@ export function AssetsClient() {
           {assets.map((a) => (
             <div
               key={a.id}
-              className="group overflow-hidden rounded-xl border border-ink-200 bg-white shadow-soft"
+              onClick={() => setDetail(a)}
+              className="group cursor-pointer overflow-hidden rounded-xl border border-ink-200 bg-white shadow-soft transition hover:border-brand/50 hover:shadow-md"
+              title="查看详情"
             >
               <div className="flex aspect-video items-center justify-center bg-ink-50">
                 {a.kind === "IMAGE" ? (
@@ -211,17 +234,33 @@ export function AssetsClient() {
                   {a.name}
                 </div>
                 <div className="mt-0.5 flex items-center justify-between text-xs text-ink-400">
-                  <span>{fmtSize(a.size)}</span>
+                  <span>
+                    {KIND_LABEL[a.kind]} · {fmtSize(a.size)}
+                  </span>
                   <div className="flex gap-1 opacity-0 transition group-hover:opacity-100">
+                    <button
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setDetail(a);
+                      }}
+                      className="rounded p-1 hover:bg-ink-50"
+                      title="重命名"
+                    >
+                      <Pencil className="h-3.5 w-3.5" />
+                    </button>
                     <a
                       href={`/api/assets/${a.id}/download`}
+                      onClick={(e) => e.stopPropagation()}
                       className="rounded p-1 hover:bg-ink-50"
                       title="下载"
                     >
                       <Download className="h-3.5 w-3.5" />
                     </a>
                     <button
-                      onClick={() => doDelete(a.id)}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        doDelete(a.id);
+                      }}
                       className="rounded p-1 hover:bg-red-50 hover:text-red-600"
                       title="删除"
                     >
@@ -257,6 +296,241 @@ export function AssetsClient() {
           }}
         />
       )}
+
+      {detail && (
+        <AssetDetailModal
+          asset={detail}
+          onClose={() => setDetail(null)}
+          onRenamed={(updated) => {
+            setDetail(updated);
+            loadAssets();
+          }}
+          onDeleted={() => {
+            setDetail(null);
+            loadAssets();
+          }}
+        />
+      )}
+    </div>
+  );
+}
+
+function AssetDetailModal({
+  asset,
+  onClose,
+  onRenamed,
+  onDeleted,
+}: {
+  asset: Asset;
+  onClose: () => void;
+  onRenamed: (updated: Asset) => void;
+  onDeleted: () => void;
+}) {
+  const [name, setName] = useState(asset.name);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [savedMsg, setSavedMsg] = useState("");
+  const [textContent, setTextContent] = useState<string | null>(null);
+  const [fullscreen, setFullscreen] = useState<MediaPreviewItem | null>(null);
+
+  // 文本资产：读取内容用于预览
+  useEffect(() => {
+    if (asset.kind !== "TEXT") return;
+    fetch(`/api/files/${asset.id}`)
+      .then((r) => (r.ok ? r.text() : null))
+      .then((t) => setTextContent(t))
+      .catch(() => setTextContent(null));
+  }, [asset.id, asset.kind]);
+
+  async function saveName() {
+    const trimmed = name.trim();
+    if (!trimmed) {
+      setError("名称不能为空");
+      return;
+    }
+    if (trimmed === asset.name) {
+      setSavedMsg("名称未变化");
+      setTimeout(() => setSavedMsg(""), 1500);
+      return;
+    }
+    setBusy(true);
+    setError("");
+    setSavedMsg("");
+    try {
+      const res = await fetch(`/api/assets/${asset.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: trimmed }),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(d.error || "重命名失败");
+      onRenamed(d.asset as Asset);
+      setSavedMsg("已保存");
+      setTimeout(() => setSavedMsg(""), 1500);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "重命名失败");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function doDelete() {
+    if (!confirm("确定删除该资产？")) return;
+    const res = await fetch(`/api/assets/${asset.id}`, { method: "DELETE" });
+    if (res.ok) onDeleted();
+  }
+
+  function openFullscreen() {
+    if (asset.kind === "TEXT") {
+      setFullscreen({ kind: "TEXT", text: textContent ?? "" });
+    } else {
+      setFullscreen({ kind: asset.kind, assetId: asset.id, title: asset.name });
+    }
+  }
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
+      onClick={onClose}
+    >
+      <div
+        className="flex max-h-[92vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl bg-white shadow-soft"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-center justify-between border-b border-ink-200 px-6 py-4">
+          <h2 className="text-base font-semibold text-ink-900">资产详情</h2>
+          <button onClick={onClose} className="text-ink-400 hover:text-ink-700">
+            <X className="h-5 w-5" />
+          </button>
+        </div>
+
+        <div className="flex-1 overflow-y-auto px-6 py-4">
+          {/* 预览 */}
+          <div className="relative flex min-h-[160px] items-center justify-center rounded-xl bg-ink-50 p-3">
+            {asset.kind === "IMAGE" && (
+              // eslint-disable-next-line @next/next/no-img-element
+              <img
+                src={`/api/files/${asset.id}`}
+                alt={asset.name}
+                className="max-h-72 w-full rounded-lg object-contain"
+              />
+            )}
+            {asset.kind === "VIDEO" && (
+              // eslint-disable-next-line jsx-a11y/media-has-caption
+              <video
+                src={`/api/files/${asset.id}`}
+                controls
+                className="max-h-72 w-full rounded-lg"
+              />
+            )}
+            {asset.kind === "AUDIO" && (
+              <div className="flex w-full max-w-md flex-col items-center gap-3">
+                <AudioLines className="h-12 w-12 text-ink-300" />
+                {/* eslint-disable-next-line jsx-a11y/media-has-caption */}
+                <audio src={`/api/files/${asset.id}`} controls className="w-full" />
+              </div>
+            )}
+            {asset.kind === "TEXT" && (
+              <pre className="max-h-72 w-full overflow-y-auto whitespace-pre-wrap break-words rounded-lg bg-white p-3 text-xs leading-relaxed text-ink-700">
+                {textContent ?? "加载中…"}
+              </pre>
+            )}
+            <button
+              onClick={openFullscreen}
+              className="absolute right-3 top-3 flex items-center gap-1 rounded bg-black/50 px-2 py-1 text-[11px] text-white transition hover:bg-black/70"
+              title="全屏查看"
+            >
+              <Maximize2 className="h-3.5 w-3.5" />
+              全屏
+            </button>
+          </div>
+
+          {/* 名称（可重命名） */}
+          <div className="mt-4">
+            <div className="mb-1.5 text-xs font-medium text-ink-500">名称</div>
+            <div className="flex items-center gap-2">
+              <input
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                onKeyDown={(e) => e.key === "Enter" && saveName()}
+                placeholder="资产名称"
+                className="flex-1 rounded-lg border border-ink-200 bg-ink-50 px-3 py-2 text-sm outline-none focus:border-brand focus:ring-2 focus:ring-brand/20"
+              />
+              <button
+                onClick={saveName}
+                disabled={busy}
+                className="shrink-0 rounded-lg bg-brand px-4 py-2 text-sm font-medium text-white transition hover:bg-brand-600 disabled:opacity-50"
+              >
+                {busy ? "保存中…" : "重命名"}
+              </button>
+            </div>
+            {savedMsg && (
+              <div className="mt-1.5 text-xs text-emerald-600">{savedMsg}</div>
+            )}
+            {error && (
+              <div className="mt-1.5 rounded-lg bg-red-50 px-3 py-2 text-sm text-red-600">
+                {error}
+              </div>
+            )}
+          </div>
+
+          {/* 元信息 */}
+          <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4">
+            <MetaItem label="类型" value={KIND_LABEL[asset.kind]} />
+            <MetaItem label="大小" value={fmtSize(asset.size)} />
+            <MetaItem label="格式" value={asset.ext.toUpperCase()} />
+            <MetaItem label="创建时间" value={fmtDate(asset.createdAt)} />
+          </div>
+
+          {asset.categories.length > 0 && (
+            <div className="mt-3">
+              <div className="mb-1.5 text-xs font-medium text-ink-500">分类</div>
+              <div className="flex flex-wrap gap-1.5">
+                {asset.categories.map((c) => (
+                  <span
+                    key={c.category.id}
+                    className="rounded bg-brand-50 px-2 py-0.5 text-xs text-brand-600"
+                  >
+                    {c.category.name}
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+
+        <div className="flex items-center justify-between border-t border-ink-200 px-6 py-4">
+          <button
+            onClick={doDelete}
+            className="flex items-center gap-1.5 rounded-lg border border-red-200 px-4 py-2 text-sm text-red-600 transition hover:bg-red-50"
+          >
+            <Trash2 className="h-4 w-4" />
+            删除
+          </button>
+          <a
+            href={`/api/assets/${asset.id}/download`}
+            className="flex items-center gap-1.5 rounded-lg bg-brand px-4 py-2 text-sm font-medium text-white transition hover:bg-brand-600"
+          >
+            <Download className="h-4 w-4" />
+            下载
+          </a>
+        </div>
+      </div>
+
+      {fullscreen && (
+        <MediaLightbox item={fullscreen} onClose={() => setFullscreen(null)} />
+      )}
+    </div>
+  );
+}
+
+function MetaItem({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="rounded-lg border border-ink-100 bg-ink-50 px-3 py-2">
+      <div className="text-[10px] text-ink-400">{label}</div>
+      <div className="mt-0.5 truncate text-sm text-ink-700" title={value}>
+        {value}
+      </div>
     </div>
   );
 }

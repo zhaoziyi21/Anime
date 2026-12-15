@@ -214,6 +214,7 @@ model CanvasEdge {
   canvasId  String
   source    String
   target    String
+  data      String   @default("{}")
   createdAt DateTime @default(now())
 
   canvas Canvas @relation(fields: [canvasId], references: [id], onDelete: Cascade)
