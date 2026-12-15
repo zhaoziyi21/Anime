@@ -170,6 +170,7 @@ export function EditorNodePanel({
       });
       const d = await res.json();
       if (!res.ok) throw new Error(d.error || "导出提交失败");
+      onChange({ activeJobId: d.job.id });
       const job = await pollJob(d.job.id);
       setExportAssetId(job.result?.mp4AssetId ?? null);
       setZipAssetId(job.result?.zipAssetId ?? null);
@@ -177,6 +178,7 @@ export function EditorNodePanel({
       setError(e instanceof Error ? e.message : "导出失败");
     } finally {
       setExporting(false);
+      onChange({ activeJobId: null });
     }
   }
 

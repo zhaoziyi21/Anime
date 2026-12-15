@@ -129,6 +129,7 @@ export function ScriptNodePanel({
       });
       const d = await res.json();
       if (!res.ok) throw new Error(d.error || "提交失败");
+      onChange({ activeJobId: d.job.id });
       const job = await pollJob(d.job.id);
       const expanded = job.result?.text ?? "";
       setScript(expanded);
@@ -139,6 +140,7 @@ export function ScriptNodePanel({
       setGenProgress("");
     } finally {
       setBusy(false);
+      onChange({ activeJobId: null });
     }
   }
 
@@ -166,6 +168,7 @@ export function ScriptNodePanel({
       });
       const d = await res.json();
       if (!res.ok) throw new Error(d.error || "提交失败");
+      onChange({ activeJobId: d.job.id });
       const job = await pollJob(d.job.id);
       let parsed: unknown;
       try {
@@ -182,6 +185,7 @@ export function ScriptNodePanel({
       setGenProgress("");
     } finally {
       setBusy(false);
+      onChange({ activeJobId: null });
     }
   }
 
@@ -225,11 +229,13 @@ export function ScriptNodePanel({
       });
       const d = await res.json();
       if (!res.ok) throw new Error(d.error || "提交失败");
+      onChange({ activeJobId: d.job.id });
       const job = await pollJob(d.job.id);
       const assetId = job.result?.assetId;
       persist(shotsRef.current.map((s, i) => (i === index ? { ...s, imageAssetId: assetId, status: "done" as const } : s)));
     } finally {
       setWorking(null);
+      onChange({ activeJobId: null });
     }
   }
 
@@ -252,11 +258,13 @@ export function ScriptNodePanel({
       });
       const d = await res.json();
       if (!res.ok) throw new Error(d.error || "提交失败");
+      onChange({ activeJobId: d.job.id });
       const job = await pollJob(d.job.id);
       const assetId = job.result?.assetId;
       persist(shotsRef.current.map((s, i) => (i === index ? { ...s, videoAssetId: assetId } : s)));
     } finally {
       setWorking(null);
+      onChange({ activeJobId: null });
     }
   }
 
@@ -279,11 +287,13 @@ export function ScriptNodePanel({
       });
       const d = await res.json();
       if (!res.ok) throw new Error(d.error || "提交失败");
+      onChange({ activeJobId: d.job.id });
       const job = await pollJob(d.job.id);
       const assetId = job.result?.assetId;
       persist(shotsRef.current.map((s, i) => (i === index ? { ...s, audioAssetId: assetId } : s)));
     } finally {
       setWorking(null);
+      onChange({ activeJobId: null });
     }
   }
 
@@ -350,6 +360,7 @@ export function ScriptNodePanel({
       });
       const d = await res.json();
       if (!res.ok) throw new Error(d.error || "导出提交失败");
+      onChange({ activeJobId: d.job.id });
       const job = await pollJob(d.job.id);
       setExportAssetId(job.result?.mp4AssetId ?? null);
       setZipAssetId(job.result?.zipAssetId ?? null);
@@ -357,6 +368,7 @@ export function ScriptNodePanel({
       setExportError(e instanceof Error ? e.message : "导出失败");
     } finally {
       setExporting(false);
+      onChange({ activeJobId: null });
     }
   }
 

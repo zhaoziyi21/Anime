@@ -10,6 +10,7 @@ import {
   volcengineImage,
   volcengineVideo,
   volcengineAudio,
+  volcengineSeedAudio,
 } from "./volcengine";
 import {
   minimaxImage,
@@ -41,7 +42,7 @@ export async function runProvider(
 
   if (type === "IMAGE") {
     if (modelId.startsWith("qwen-image")) return qwenImage(modelId, payload as any);
-    if (modelId.startsWith("seedream")) return volcengineImage(modelId, payload as any);
+    if (modelId.startsWith("seedream")) return volcengineImage(model?.apiModel ?? modelId, payload as any);
     if (modelId.startsWith("kling-image")) return klingImage(modelId, payload as any);
     if (modelId.startsWith("image-01")) return minimaxImage(modelId, payload as any);
     if (modelId.startsWith("cogview")) return zhipuImage(modelId, payload as any);
@@ -50,13 +51,14 @@ export async function runProvider(
   if (type === "VIDEO") {
     if (modelId.startsWith("wan")) return qwenVideo(modelId, payload as any);
     if (modelId.startsWith("kling-4.0")) return klingVideo(modelId, payload as any);
-    if (modelId.startsWith("seedance")) return volcengineVideo(modelId, payload as any);
+    if (modelId.startsWith("seedance")) return volcengineVideo(model?.apiModel ?? modelId, payload as any);
     if (modelId.startsWith("minimax-video")) return minimaxVideo(modelId, payload as any);
     if (modelId.startsWith("vidu")) return viduVideo(modelId, payload as any);
   }
 
   if (type === "AUDIO") {
     if (modelId.startsWith("cosyvoice")) return qwenAudio(modelId, payload as any);
+    if (modelId.startsWith("seed-audio")) return volcengineSeedAudio(model?.apiModel ?? modelId, payload as any);
     if (modelId.startsWith("doubao-tts")) return volcengineAudio(modelId, payload as any);
     if (modelId.startsWith("speech-")) return minimaxSpeech(modelId, payload as any);
     if (modelId.startsWith("music-")) return minimaxMusic(modelId, payload as any);

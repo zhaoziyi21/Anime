@@ -14,6 +14,7 @@ type Model = {
   capability: string;
   strong: string;
   maxVideoSeconds?: number;
+  videoResolutions?: string[];
   mock?: boolean;
   pricing: Record<string, Record<string, number> | undefined>;
 };
@@ -137,6 +138,15 @@ export function NodeEditorPanel({
     };
   }, []);
 
+  // 模型切换后，若当前清晰度不被所选模型支持，回退到 720p（所有视频模型均支持）
+  useEffect(() => {
+    const m = models.find((x) => x.id === modelId);
+    const allowed = m?.videoResolutions;
+    if (allowed && allowed.length && !allowed.includes(videoRes)) {
+      setVideoRes("720p");
+    }
+  }, [modelId, models]); // eslint-disable-line react-hooks/exhaustive-deps
+
   useEffect(() => {
     if (capability === "image" || capability === "video") {
       Promise.all(
@@ -158,6 +168,12 @@ export function NodeEditorPanel({
   }, [capability]);
 
   const availableModels = models.filter((m) => m.capability === capability);
+  const selectedModel = availableModels.find((m) => m.id === modelId);
+  const allowedVideoResolutions: string[] = selectedModel?.videoResolutions ?? [
+    "480p",
+    "720p",
+    "1080p",
+  ];
 
   const estimate = useCallback((): number => {
     const m = availableModels.find((x) => x.id === modelId);
@@ -212,6 +228,7 @@ export function NodeEditorPanel({
           });
           const dd = await res.json();
           if (!res.ok) throw new Error(dd.error || "提交失败");
+          onChange({ activeJobId: dd.job.id });
           const job = await pollJob(dd.job.id);
           const assetId = job.result?.assetId;
           if (i === 0) {
@@ -231,6 +248,7 @@ export function NodeEditorPanel({
         setGenError(e instanceof Error ? e.message : "生成失败");
       } finally {
         setProgress(null);
+        onChange({ activeJobId: null });
       }
       return;
     }
@@ -283,8 +301,8 @@ export function NodeEditorPanel({
       setProgress(null);
       return;
     }
-    onChange({ modelId });
     const jid = data.job.id;
+    onChange({ modelId, activeJobId: jid });
     setJobId(jid);
     setQueuedHint(false);
     const startedAt = Date.now();
@@ -302,11 +320,13 @@ export function NodeEditorPanel({
         setQueuedHint(false);
         if (job.result?.assetId) onChange({ resultAssetId: job.result.assetId });
         if (job.result?.text) onChange({ resultText: job.result.text });
+        onChange({ activeJobId: null });
       } else if (job.status === "FAILED" || job.status === "CANCELLED") {
         clearInterval(pollRef.current!);
         setProgress(null);
         setQueuedHint(false);
         setGenError(job.error || "生成失败");
+        onChange({ activeJobId: null });
       }
     }, 1000);
   }
@@ -487,9 +507,11 @@ export function NodeEditorPanel({
               onChange={(e) => setVideoRes(e.target.value as "480p" | "720p" | "1080p")}
               className="w-full rounded-lg border border-ink-200 bg-ink-50 px-2 py-2 text-sm outline-none"
             >
-              <option value="480p">480p</option>
-              <option value="720p">720p</option>
-              <option value="1080p">1080p</option>
+              {allowedVideoResolutions.map((r) => (
+                <option key={r} value={r}>
+                  {r}
+                </option>
+              ))}
             </select>
           </Field>
           <Field label="时长">

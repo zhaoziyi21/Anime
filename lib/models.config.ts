@@ -20,6 +20,10 @@ export type ModelDef = {
   mock?: boolean;
   // 走 lib/providers/gateway.ts（OpenAI 兼容中转网关，AI_GATEWAY_API_KEY）
   gateway?: boolean;
+  // 厂商 API 实际 Model ID（或推理接入点 ep-xxx）；与内部 id 不同时填写，调用时优先使用
+  apiModel?: string;
+  // 视频模型支持的清晰度（省略则默认全部 480p/720p/1080p）
+  videoResolutions?: ("480p" | "720p" | "1080p")[];
 };
 
 export const MODELS: ModelDef[] = [
@@ -43,9 +47,10 @@ export const MODELS: ModelDef[] = [
   { id: "doubao-seed-2.1-turbo", name: "doubao-seed-2.1-turbo", vendor: "火山引擎", capability: "text", strong: "通用对话", pricing: { text: { perKTokenCents: 100 } } },
 
   // ---- 图片 ----
-  { id: "seedream-5.5", name: "Seedream 5.5", vendor: "火山引擎", capability: "image", strong: "文生图 / 编辑 / 参考图", pricing: { image: { perImageCents: 40 } } },
-  { id: "seedream-5.0-pro", name: "Seedream 5.0 Pro", vendor: "火山引擎", capability: "image", strong: "文生图", pricing: { image: { perImageCents: 35 } } },
-  { id: "seedream-5.0-flash", name: "Seedream 5.0 Flash", vendor: "火山引擎", capability: "image", strong: "文生图（快速）", pricing: { image: { perImageCents: 15 } } },
+  { id: "seedream-5.5", name: "Doubao-Seedream-5.5", vendor: "火山引擎", capability: "image", strong: "文生图 / 编辑 / 参考图", pricing: { image: { perImageCents: 40 } }, apiModel: "doubao-seedream-5-5-261028" },
+  { id: "seedream-5.0-pro", name: "Doubao-Seedream-5.0-pro", vendor: "火山引擎", capability: "image", strong: "文生图", pricing: { image: { perImageCents: 35 } }, apiModel: "doubao-seedream-5-0-pro-260628" },
+  { id: "seedream-5.0-flash", name: "Doubao-Seedream-5.0-flash", vendor: "火山引擎", capability: "image", strong: "文生图（快速）", pricing: { image: { perImageCents: 15 } }, apiModel: "doubao-seedream-5-0-flash-260915" },
+  { id: "seedream-4.0", name: "Doubao-Seedream-4.0", vendor: "火山引擎", capability: "image", strong: "文生图 / 图生图", pricing: { image: { perImageCents: 30 } }, apiModel: "doubao-seedream-4-0-260415" },
   { id: "qwen-image-2.0", name: "Qwen-Image-2.0", vendor: "阿里云百炼", capability: "image", strong: "文生图 / 图编辑", pricing: { image: { perImageCents: 30 } } },
   { id: "qwen-image-2.0-pro", name: "Qwen-Image-2.0 Pro", vendor: "阿里云百炼", capability: "image", strong: "文生图（高精）", pricing: { image: { perImageCents: 45 } } },
   { id: "kling-image-4.0", name: "Kling Image 4.0", vendor: "快手可灵", capability: "image", strong: "原生 8K / 汉字", pricing: { image: { perImageCents: 50 } } },
@@ -55,8 +60,9 @@ export const MODELS: ModelDef[] = [
   // ---- 视频 ----
   { id: "kling-4.0", name: "Kling 4.0", vendor: "快手可灵", capability: "video", strong: "文生/图生/首尾帧", pricing: { video: { perSecondCents: 60 } }, maxVideoSeconds: 10 },
   { id: "kling-4.0-flash", name: "Kling 4.0 Flash", vendor: "快手可灵", capability: "video", strong: "快速生成", pricing: { video: { perSecondCents: 30 } }, maxVideoSeconds: 10 },
-  { id: "seedance-2.0", name: "Seedance 2.0", vendor: "火山引擎", capability: "video", strong: "文生/图生", pricing: { video: { perSecondCents: 50 } }, maxVideoSeconds: 10 },
-  { id: "seedance-2.0-fast", name: "Seedance 2.0 Fast", vendor: "火山引擎", capability: "video", strong: "快速生成", pricing: { video: { perSecondCents: 30 } }, maxVideoSeconds: 10 },
+  { id: "seedance-2.0", name: "Doubao-Seedance-2.0", vendor: "火山引擎", capability: "video", strong: "文生/图生", pricing: { video: { perSecondCents: 50 } }, maxVideoSeconds: 10, apiModel: "doubao-seedance-2-0-260128", videoResolutions: ["480p", "720p", "1080p"] },
+  { id: "seedance-2.0-fast", name: "Doubao-Seedance-2.0-fast", vendor: "火山引擎", capability: "video", strong: "快速生成", pricing: { video: { perSecondCents: 30 } }, maxVideoSeconds: 10, apiModel: "doubao-seedance-2-0-fast-260128", videoResolutions: ["480p", "720p"] },
+  { id: "seedance-2.0-mini", name: "Doubao-Seedance-2.0-mini", vendor: "火山引擎", capability: "video", strong: "快速生成（轻量）", pricing: { video: { perSecondCents: 20 } }, maxVideoSeconds: 10, apiModel: "doubao-seedance-2-0-mini-260615", videoResolutions: ["480p", "720p"] },
   { id: "minimax-video-h3", name: "minimax-video-h3", vendor: "MiniMax", capability: "video", strong: "首尾帧/运镜", pricing: { video: { perSecondCents: 40 } }, maxVideoSeconds: 10 },
   { id: "minimax-video-h3-max", name: "minimax-video-h3-max", vendor: "MiniMax", capability: "video", strong: "首尾帧/运镜（高精）", pricing: { video: { perSecondCents: 50 } }, maxVideoSeconds: 10 },
   { id: "minimax-video-v2.3", name: "minimax-video-v2.3", vendor: "MiniMax", capability: "video", strong: "文生/图生", pricing: { video: { perSecondCents: 35 } }, maxVideoSeconds: 10 },
@@ -67,6 +73,7 @@ export const MODELS: ModelDef[] = [
 
   // ---- 音频 ----
   { id: "doubao-tts-2.0", name: "豆包语音合成 2.0", vendor: "火山引擎", capability: "audio", strong: "配音旁白 / 音色复刻", pricing: { audio: { perKCharCents: 20 } } },
+  { id: "seed-audio-1.5", name: "Doubao-Seed-Audio-1.5", vendor: "火山引擎", capability: "audio", strong: "语音合成 / 音效 / 配乐", pricing: { audio: { perKCharCents: 60 } }, apiModel: "doubao-seed-audio-1-5-261128" },
   { id: "speech-2.8-hd", name: "speech-2.8-hd", vendor: "MiniMax", capability: "audio", strong: "情绪渲染 / 音色复刻", pricing: { audio: { perKCharCents: 30 } } },
   { id: "cosyvoice-v3-plus", name: "cosyvoice-v3-plus", vendor: "阿里云百炼", capability: "audio", strong: "配音旁白", pricing: { audio: { perKCharCents: 20 } } },
   { id: "music-3.0", name: "music-3.0", vendor: "MiniMax", capability: "audio", strong: "音乐配乐", pricing: { audio: { perKCharCents: 50 } } },

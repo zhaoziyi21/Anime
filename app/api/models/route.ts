@@ -10,6 +10,7 @@ export async function GET() {
       capability: m.capability,
       strong: m.strong,
       maxVideoSeconds: m.maxVideoSeconds,
+      videoResolutions: m.videoResolutions,
       mock: m.mock,
       pricing: m.pricing,
     })),

@@ -85,16 +85,40 @@ export async function volcengineVideo(
   modelId: string,
   p: VideoPayload,
 ): Promise<BinaryResult> {
-  const content: { type: string; text?: string; image_url?: { url: string } }[] = [
-    { type: "text", text: p.prompt },
-  ];
+  const content: {
+    type: string;
+    text?: string;
+    role?: string;
+    image_url?: { url: string };
+  }[] = [];
+  // 首帧 / 尾帧：图生视频（首尾帧需显式 role）
   if (p.firstFrameUrl) {
-    content.unshift({ type: "image_url", image_url: { url: p.firstFrameUrl } });
+    content.push({
+      type: "image_url",
+      role: "first_frame",
+      image_url: { url: p.firstFrameUrl },
+    });
   }
+  if (p.lastFrameUrl) {
+    content.push({
+      type: "image_url",
+      role: "last_frame",
+      image_url: { url: p.lastFrameUrl },
+    });
+  }
+  content.push({ type: "text", text: p.prompt });
+
   const submit = await httpJson<{ id?: string }>(`${BASE}/contents/generations/tasks`, {
     method: "POST",
     headers: authHeaders(),
-    body: JSON.stringify({ model: modelId, content }),
+    body: JSON.stringify({
+      model: modelId,
+      content,
+      ...(p.seconds ? { duration: p.seconds } : {}),
+      ...(p.resolution ? { resolution: p.resolution } : {}),
+      ...(p.ratio ? { ratio: p.ratio } : {}),
+      watermark: false,
+    }),
   });
   const taskId = submit.id;
   if (!taskId) throw new Error("Seedance 视频任务提交失败");
@@ -150,6 +174,43 @@ export async function volcengineAudio(
     kind: "binary",
     data: Buffer.from(b64, "base64"),
     mimeType: ext === "wav" ? "audio/wav" : "audio/mpeg",
+    ext,
+    usage: { chars: text.length },
+  };
+}
+
+// 音频：Seed Audio 1.5（Content Generation API，同步返回 URL）。
+// 文生音频 / 音图视频参考 / 分轨 / 翻配；此处按「文生音频」最小接入。
+export async function volcengineSeedAudio(
+  modelId: string,
+  p: AudioPayload,
+): Promise<BinaryResult> {
+  const text = p.text || p.prompt;
+  // Seed Audio 1.5 仅支持 wav/mp3/pcm/ogg_opus；ogg_opus 固定 48000，其余默认 44100
+  const fmt = p.format === "ogg_opus" ? "ogg_opus" : p.format === "mp3" ? "mp3" : "wav";
+  const data = await httpJson<{
+    content?: { audios?: { url?: string }[] };
+    error?: { message?: string };
+  }>(`${BASE}/contents/generations`, {
+    method: "POST",
+    headers: authHeaders(),
+    body: JSON.stringify({
+      model: modelId,
+      content: [{ type: "text", text }],
+      output_format: fmt,
+      audio_config: { sample_rate: fmt === "ogg_opus" ? 48000 : 44100 },
+    }),
+  }, { timeoutMs: 5 * 60_000, retries: 0 });
+  const url = data.content?.audios?.[0]?.url;
+  if (!url) throw new Error(data.error?.message || "Seed Audio 音频任务无结果");
+
+  const dl = await downloadBuffer(url);
+  const ext = fmt === "ogg_opus" ? "ogg" : fmt === "mp3" ? "mp3" : "wav";
+  const mimeType = ext === "ogg" ? "audio/ogg" : ext === "mp3" ? "audio/mpeg" : "audio/wav";
+  return {
+    kind: "binary",
+    data: dl.data,
+    mimeType,
     ext,
     usage: { chars: text.length },
   };

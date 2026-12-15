@@ -241,7 +241,22 @@ export function CanvasEditor({ canvasId }: { canvasId: string }) {
     else if (selectedEdgeId) deleteEdge(selectedEdgeId);
   }
 
-  async function onBeforeDelete() {
+  async function onBeforeDelete({ nodes: deletingNodes }: { nodes: CanvasRFNode[]; edges: CanvasRFEdge[] }) {
+    // 生成中删除确认 + 取消排队任务（键盘 Delete 与程序化删除都会走到这里）
+    const generating = deletingNodes.filter(
+      (n) => typeof n.data.activeJobId === "string" && n.data.activeJobId.length > 0,
+    );
+    if (generating.length) {
+      const ok = window.confirm(
+        `所选节点中有 ${generating.length} 个正在生成。\n删除将取消其「排队中」的任务；已开始运行的任务无法取消，仍会继续执行并扣费。\n确定删除？`,
+      );
+      if (!ok) return false;
+      await Promise.all(
+        generating.map((n) =>
+          fetch(`/api/jobs/${n.data.activeJobId as string}`, { method: "POST" }).catch(() => {}),
+        ),
+      );
+    }
     // 在删除前快照，供 onDelete 生成单次撤销记录（节点与连线一起恢复）。
     deleteSnapshotRef.current = {
       nodes: nodesRef.current,
