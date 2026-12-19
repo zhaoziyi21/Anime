@@ -26,6 +26,9 @@ export type ExportBgm = {
   loop?: boolean;
   fadeIn?: number; // 秒
   fadeOut?: number;
+  startTime?: number; // 秒（默认 0）
+  duration?: number; // 秒（缺省铺满整条时间线）
+  sourceStart?: number; // 源音频裁剪起点（秒）
 };
 
 // 独立音频片段（对白 A1 / 音效 A2），带时间轴定位。
@@ -191,7 +194,7 @@ function buildFilterGraph(
   }
   let vAfter = vStream;
   if (burnSubtitle) {
-    filters.push(`${vAfter}subtitles='${escapeFilterPath(srtFile)}'[ss]`);
+    filters.push(`${vAfter}subtitles=filename='${escapeFilterPath(srtFile)}'[ss]`);
     vAfter = "[ss]";
   }
 
@@ -249,10 +252,12 @@ function buildFilterGraph(
   for (const b of bgmIdx) {
     audios.push({
       inputIdx: b.inputIdx,
-      startMs: 0,
+      startMs: Math.round(adjustStart(b.bgm.startTime ?? 0) * 1000),
       volume: b.bgm.volume ?? 0.6,
       fadeIn: b.bgm.fadeIn,
       fadeOut: b.bgm.fadeOut,
+      durationSec: b.bgm.duration,
+      sourceStartSec: b.bgm.sourceStart,
     });
   }
 
@@ -265,13 +270,19 @@ function buildFilterGraph(
         "asetpts=PTS-STARTPTS",
       );
     }
-    chain.push(
-      `aformat=sample_rates=44100:channel_layouts=stereo`,
-      `adelay=delays=${a.startMs}:all=1`,
-      `volume=${a.volume}`,
-    );
+    chain.push(`aformat=sample_rates=44100:channel_layouts=stereo`);
+    if (a.startMs > 0) {
+      // 旧版 ffmpeg 无 all 选项：立体声需给两个声道各自的延迟
+      chain.push(`adelay=delays=${a.startMs}|${a.startMs}`);
+    }
+    chain.push(`volume=${a.volume}`);
     if (a.fadeIn) chain.push(`afade=t=in:st=0:d=${a.fadeIn}`);
-    if (a.fadeOut) chain.push(`afade=t=out:st=${Math.max(0, total - (a.fadeOut ?? 0)).toFixed(2)}:d=${a.fadeOut}`);
+    if (a.fadeOut) {
+      // 淡出应相对该音频自身的结束点（定位后的 BGM 结束点可能早于整条时间线终点）
+      const audioEnd = a.startMs / 1000 + (a.durationSec ?? total);
+      const fadeStart = Math.max(0, audioEnd - (a.fadeOut ?? 0));
+      chain.push(`afade=t=out:st=${fadeStart.toFixed(2)}:d=${a.fadeOut}`);
+    }
     chain.push(`atrim=0:${total.toFixed(2)}`);
     filters.push(`[${a.inputIdx}:a]${chain.join(",")}[am${k}]`);
     aLabels.push(`[am${k}]`);
@@ -349,8 +360,13 @@ export async function processExportJob(jobId: string): Promise<void> {
     dir = await mkdtemp(path.join(tmpdir(), "anime-export-"));
     const overlaps = crossfadeDurations(clips);
     const srt = buildSrt(clips, overlaps);
+    // 无字幕时 buildSrt 返回空串；空 .srt 会让 ffmpeg subtitles 滤镜报「Unable to open」，
+    // 因此只有存在字幕内容时才写文件并烧录（否则直接跳过字幕滤镜）。
+    const hasSubtitle = srt.trim().length > 0;
     const srtFile = path.join(dir, "subs.srt");
-    await writeFile(srtFile, srt, "utf8");
+    if (hasSubtitle) {
+      await writeFile(srtFile, srt, "utf8");
+    }
 
     const { filters, hasAudio } = buildFilterGraph(
       clipVideoIdx,
@@ -359,7 +375,7 @@ export async function processExportJob(jobId: string): Promise<void> {
       sfx,
       bgmIdx,
       srtFile,
-      payload.burnSubtitle !== false,
+      hasSubtitle && payload.burnSubtitle !== false,
       width,
       height,
     );
@@ -380,12 +396,8 @@ export async function processExportJob(jobId: string): Promise<void> {
 
     await runFfmpeg(args, { cwd: dir });
 
-    // 运行期间被取消：不再生成资产 / 回写成功
-    const cur = await db.job.findUnique({ where: { id: jobId }, select: { status: true } });
-    if (cur?.status === "CANCELLED") {
-      if (outRel) await rm(absPath(outRel), { force: true }).catch(() => {});
-      return;
-    }
+    // 注：运行中不可取消（/api/jobs/[id] 仅允许 QUEUED→CANCELLED），
+    // 故无需在此检查 CANCELLED；直接进入产物落盘。
 
     const size = (await stat(outAbs)).size;
     const asset = await db.asset.create({

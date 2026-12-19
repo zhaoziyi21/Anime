@@ -46,6 +46,12 @@ export function NodeView({ data, selected }: NodeProps) {
   const inputs = NODE_INPUTS[type];
   const [preview, setPreview] = useState<MediaPreviewItem | null>(null);
 
+  // 生成进度（画布级轮询写回 node.data，面板关闭后节点卡片仍可持续展示）
+  const activeJobId = typeof d.activeJobId === "string" ? d.activeJobId : "";
+  const activeJobProgress = typeof d.activeJobProgress === "number" ? d.activeJobProgress : null;
+  const activeJobStatus = typeof d.activeJobStatus === "string" ? d.activeJobStatus : "";
+  const generating = activeJobId.length > 0 && activeJobProgress !== null;
+
   // 保存到资产（需求 4）：文本/图片/视频/音频常驻按钮，空节点置灰。
   const saveable = type === "TEXT" || type === "IMAGE" || type === "VIDEO" || type === "AUDIO";
   const currentAssetId = (d.resultAssetId as string) || (d.assetId as string) || undefined;
@@ -237,6 +243,24 @@ export function NodeView({ data, selected }: NodeProps) {
         </div>
       )}
       {saveErr && <div className="mt-1 text-[9px] text-red-500">{saveErr}</div>}
+
+      {generating && (
+        <div className="mt-2">
+          <div className="mb-1 flex items-center justify-between text-[9px] text-ink-400">
+            <span>{activeJobStatus === "QUEUED" ? "排队中…" : `生成中 ${activeJobProgress}%`}</span>
+          </div>
+          <div className="h-1 w-full overflow-hidden rounded-full bg-ink-100">
+            {activeJobStatus === "QUEUED" ? (
+              <div className="h-full w-1/3 animate-pulse rounded-full bg-brand" />
+            ) : (
+              <div
+                className="h-full bg-brand transition-all duration-300"
+                style={{ width: `${activeJobProgress}%` }}
+              />
+            )}
+          </div>
+        </div>
+      )}
 
       <Handle
         id={OUTPUT_PORT_ID}

@@ -30,6 +30,7 @@ export type TimelineClip = {
   fadeOut?: number; // 秒
   transitionOut?: Transition; // 到下一片段的转场
   parentClipId?: string; // 对齐到的 V 片段 id（A1/A2 对白·音效跟随该片段）
+  autoFill?: boolean; // A3 BGM 用：true 表示随 V 轨总长自动铺满，用户改起止后置 false
 };
 
 export type Timeline = {
@@ -109,7 +110,8 @@ export function trimClipToRange(c: TimelineClip, rangeStart: number, rangeEnd: n
     ...c,
     startTime: s - rangeStart,
     duration: e - s,
-    sourceStart: c.kind === "video" ? c.sourceStart + offset : 0,
+    // 图片无源裁剪起点；视频/音频按偏移推进 sourceStart（音频 split 后 sourceStart 非零，必须保留）
+    sourceStart: c.kind === "image" ? 0 : (c.sourceStart ?? 0) + offset,
   };
 }
 
@@ -213,6 +215,7 @@ export function migrateEditorData(raw: unknown): Timeline {
       startTime: 0,
       duration: total || 1,
       sourceStart: 0,
+      autoFill: true,
       volume: typeof b.volume === "number" ? b.volume : 0.6,
       loop: !!b.loop,
       fadeIn: typeof b.fadeIn === "number" && b.fadeIn > 0 ? b.fadeIn : undefined,

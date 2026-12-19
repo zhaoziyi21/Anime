@@ -42,7 +42,7 @@ export function EdgeView({
         path={path}
         markerEnd={markerEnd}
         style={{
-          stroke: selected ? "#c96442" : "#a8a296",
+          stroke: selected ? "#8A99A8" : "#7D7368",
           strokeWidth: selected ? 2.5 : 1.5,
         }}
       />

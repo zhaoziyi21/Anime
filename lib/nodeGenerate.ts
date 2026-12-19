@@ -19,7 +19,8 @@ export const VIDEO_DIMS: Record<string, { width: number; height: number }> = {
   "1:1": { width: 720, height: 720 },
 };
 
-export async function pollJob(jobId: string) {
+export async function pollJob(jobId: string, opts?: { timeoutMs?: number }) {
+  const deadline = opts?.timeoutMs ? Date.now() + opts.timeoutMs : 0;
   for (;;) {
     const res = await fetch(`/api/jobs/${jobId}`);
     const d = await res.json();
@@ -28,6 +29,9 @@ export async function pollJob(jobId: string) {
     if (job.status === "SUCCESS") return job;
     if (job.status === "FAILED" || job.status === "CANCELLED") {
       throw new Error(job.error || "生成失败");
+    }
+    if (deadline && Date.now() > deadline) {
+      throw new Error("任务超时，请确认 worker 是否运行");
     }
     await new Promise((r) => setTimeout(r, 1000));
   }
@@ -115,10 +119,30 @@ export function buildNodePayload(node: CanvasRFNode): {
 }
 
 // 提交 + 轮询，返回产物
-export async function runNodeGeneration(node: CanvasRFNode): Promise<{ assetId?: string; text?: string }> {
+export async function runNodeGeneration(
+  node: CanvasRFNode,
+  ctx?: { upstreamText?: string[]; refImageUrls?: string[]; firstFrameAssetId?: string; voiceAssetId?: string },
+): Promise<{ assetId?: string; text?: string }> {
   if (!GENERATABLE.has(node.data.type)) throw new Error("该节点类型不支持自动生成");
   const { type, modelId, payload, bindings, references } = buildNodePayload(node);
   if (!modelId) throw new Error("节点未选择模型");
+
+  // 注入上游上下文：让中间节点在自动拓扑里也能拿到自己的上游文本/参考图/首帧/音色
+  if (ctx?.upstreamText?.length) {
+    const p = String(payload.prompt ?? "");
+    payload.prompt = p ? `${p}\n${ctx.upstreamText.join("\n")}` : ctx.upstreamText.join("\n");
+  }
+  if (ctx?.refImageUrls?.length) {
+    const existing = (payload.refImageUrls as string[] | undefined) ?? [];
+    payload.refImageUrls = [...existing, ...ctx.refImageUrls];
+  }
+  if (type === "VIDEO" && ctx?.firstFrameAssetId && !payload.firstFrameUrl) {
+    payload.firstFrameUrl = assetUrl(ctx.firstFrameAssetId);
+  }
+  if (type === "AUDIO" && ctx?.voiceAssetId) {
+    payload.voiceId = ctx.voiceAssetId;
+  }
+
   const res = await fetch("/api/generate", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -132,8 +156,33 @@ export async function runNodeGeneration(node: CanvasRFNode): Promise<{ assetId?:
   });
   const dd = await res.json();
   if (!res.ok) throw new Error(dd.error || "提交失败");
-  const job = await pollJob(dd.job.id);
+  const job = await pollJob(dd.job.id, { timeoutMs: 10 * 60 * 1000 });
   return { assetId: job.result?.assetId, text: job.result?.text };
+}
+
+// 收集某节点的「直接上游产物」，供自动拓扑生成该节点前注入上下文。
+export function collectDirectUpstream(
+  nodeId: string,
+  nodes: CanvasRFNode[],
+  edges: CanvasRFEdge[],
+): { text: string[]; refImageUrls: string[]; firstFrameAssetId?: string; voiceAssetId?: string } {
+  const byId = new Map(nodes.map((n) => [n.id, n]));
+  const text: string[] = [];
+  const refImageUrls: string[] = [];
+  let firstFrameAssetId: string | undefined;
+  let voiceAssetId: string | undefined;
+  for (const e of edges) {
+    if (e.target !== nodeId) continue;
+    const src = byId.get(e.source);
+    if (!src) continue;
+    const product = resolveNodeProduct(src);
+    const port = e.data?.targetPort ?? e.targetHandle ?? "prompt";
+    if (product.kind === "text" && product.text) text.push(product.text);
+    else if (port === "ref" && product.assetId) refImageUrls.push(assetUrl(product.assetId));
+    else if (port === "firstFrame" && product.assetId) firstFrameAssetId = product.assetId;
+    else if (port === "voice" && product.assetId) voiceAssetId = product.assetId;
+  }
+  return { text, refImageUrls, firstFrameAssetId, voiceAssetId };
 }
 
 // 节点当前可用产物
@@ -184,6 +233,10 @@ export type UpstreamProduct = { port: string; kind: string; text?: string; asset
 
 export function nodeHasResult(node: CanvasRFNode): boolean {
   const d = node.data;
-  if (d.type === "TEXT") return typeof d.resultText === "string" && d.resultText.length > 0;
+  if (d.type === "TEXT") {
+    // 手写提示词即可视为「有结果」，避免自动拓扑把手动文本节点重新生成/因未选模型而中断
+    return (typeof d.resultText === "string" && d.resultText.length > 0)
+      || (typeof d.prompt === "string" && d.prompt.length > 0);
+  }
   return !!(d.resultAssetId || d.assetId);
 }

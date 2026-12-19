@@ -20,17 +20,17 @@ export function Topbar({
   }
 
   return (
-    <header className="flex h-14 items-center justify-between border-b border-ink-200 bg-white px-6">
-      <div className="text-sm text-ink-500">
-        欢迎，<span className="font-medium text-ink-800">{account}</span>
+    <header className="flex h-14 items-center justify-between border-b-2 border-ink-200 bg-white px-6">
+      <div className="text-sm text-ink-400">
+        欢迎，<span className="font-medium text-ink-900">{account}</span>
       </div>
       <div className="flex items-center gap-2">
-        <span className="flex items-center gap-1.5 rounded-lg border border-ink-200 px-3 py-1.5 text-sm font-medium text-ink-700">
+        <span className="btn-elastic flex items-center gap-1.5 rounded-lg border-2 border-ink-200 bg-ink-50 px-3 py-1.5 text-sm font-semibold text-ink-900 shadow-soft">
           <Wallet className="h-4 w-4 text-brand" />￥{formatCents(balanceCents)}
         </span>
         <button
           onClick={() => router.push("/shop")}
-          className="flex items-center gap-1.5 rounded-lg border border-ink-200 px-3 py-1.5 text-sm text-ink-600 transition hover:bg-ink-50"
+          className="btn-elastic flex items-center gap-1.5 rounded-lg border-2 border-ink-200 px-3 py-1.5 text-sm text-ink-600 transition hover:bg-ink-50"
           title="超市"
         >
           <ShoppingBag className="h-4 w-4" />
@@ -38,7 +38,7 @@ export function Topbar({
         </button>
         <button
           onClick={() => router.push("/stats")}
-          className="flex items-center gap-1.5 rounded-lg border border-ink-200 px-3 py-1.5 text-sm text-ink-600 transition hover:bg-ink-50"
+          className="btn-elastic flex items-center gap-1.5 rounded-lg border-2 border-ink-200 px-3 py-1.5 text-sm text-ink-600 transition hover:bg-ink-50"
           title="消耗统计"
         >
           <BarChart3 className="h-4 w-4" />
@@ -46,7 +46,7 @@ export function Topbar({
         </button>
         <button
           onClick={logout}
-          className="flex items-center gap-1.5 rounded-lg border border-ink-200 px-3 py-1.5 text-sm text-ink-600 transition hover:bg-red-50 hover:text-red-600"
+          className="btn-elastic flex items-center gap-1.5 rounded-lg border-2 border-ink-200 px-3 py-1.5 text-sm text-ink-600 transition hover:bg-red-50 hover:text-red-600"
           title="退出登录"
         >
           <LogOut className="h-4 w-4" />

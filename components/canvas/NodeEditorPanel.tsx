@@ -19,9 +19,11 @@ import {
   resolveNodeProduct,
   upstreamOrder,
   nodeHasResult,
+  collectDirectUpstream,
   type UpstreamProduct,
 } from "@/lib/nodeGenerate";
 import { hiddenPromptFor, TEXT_MODES, type TextMode } from "@/lib/nodeDefaults";
+import { defaultTargetPort } from "@/lib/nodePorts";
 import { randomUUID } from "@/lib/uuid";
 
 type RefItem = { id: string; name: string; kind: string; type: "asset" | "card" | "node" };
@@ -96,8 +98,14 @@ export function NodeEditorPanel({
   const [models, setModels] = useState<Model[]>([]);
   const [modelId, setModelId] = useState<string>((node.data.modelId as string) ?? "");
   const [jobId, setJobId] = useState<string | null>(null);
-  const [progress, setProgress] = useState<number | null>(null);
-  const [jobStatus, setJobStatus] = useState("");
+  const [progress, setProgress] = useState<number | null>(
+    typeof (node.data.activeJobProgress as number | undefined) === "number"
+      ? (node.data.activeJobProgress as number)
+      : null,
+  );
+  const [jobStatus, setJobStatus] = useState<string>(
+    (node.data.activeJobStatus as string | undefined) ?? "",
+  );
   const [genError, setGenError] = useState("");
   const [corrections, setCorrections] = useState<string[]>([]);
   const [queuedHint, setQueuedHint] = useState(false);
@@ -113,6 +121,9 @@ export function NodeEditorPanel({
   const [savedAssets, setSavedAssets] = useState<Record<string, boolean>>({});
   const [saveMsg, setSaveMsg] = useState("");
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const mentionAtRef = useRef(-1); // @ 的起始下标，用于在提示词任意位置插入
+  const mentionCursorRef = useRef(-1); // 触发 @ 时的光标位置，用于保留 @ 之后的尾部文本
+  const mentionDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // 高级选项
   const [imgRatio, setImgRatio] = useState("1:1");
@@ -158,6 +169,22 @@ export function NodeEditorPanel({
     setLastFrameId((node.data.lastFrameId as string) ?? "");
     setResults((node.data.results as NodeResult[]) ?? []);
     setModifyBaseId((node.data.modifyBaseId as string) ?? "");
+    const b = node.data.bindings as Record<string, unknown> | undefined;
+    setBindRole((b?.roleCardIds as string[] | undefined) ?? []);
+    setBindScene((b?.sceneCardIds as string[] | undefined) ?? []);
+    setBindItem((b?.itemCardIds as string[] | undefined) ?? []);
+    setBindStyle((b?.styleCardId as string | undefined) ?? "");
+
+    // 面板重新打开时，若该节点仍有运行中的任务，恢复进度显示与轮询（避免进度条断档）
+    const activeJobId = node.data.activeJobId as string | undefined;
+    if (activeJobId) {
+      const p = node.data.activeJobProgress as number | undefined;
+      const s = node.data.activeJobStatus as string | undefined;
+      setProgress(typeof p === "number" ? p : 0);
+      startJobPolling(activeJobId, s || "QUEUED");
+      // 面板接管显示后，清除节点卡片上的进度，避免与面板进度条重复
+      onChange({ activeJobProgress: null, activeJobStatus: "" });
+    }
   }, [node.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // 选项变更即持久化到 node.data（供自动拓扑/加载读取）；跳过首次挂载，避免用默认值覆盖已存值
@@ -183,9 +210,15 @@ export function NodeEditorPanel({
       firstFrameId,
       lastFrameId,
       modifyBaseId,
+      bindings: {
+        roleCardIds: bindRole,
+        sceneCardIds: bindScene,
+        itemCardIds: bindItem,
+        styleCardId: bindStyle || undefined,
+      },
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [modelId, imgRatio, imgQuality, imgCount, videoRatio, videoRes, videoDur, videoCamera, audioMode, audioLang, audioRate, audioFormat, firstFrameId, lastFrameId, modifyBaseId]);
+  }, [modelId, imgRatio, imgQuality, imgCount, videoRatio, videoRes, videoDur, videoCamera, audioMode, audioLang, audioRate, audioFormat, firstFrameId, lastFrameId, modifyBaseId, bindRole, bindScene, bindItem, bindStyle]);
 
   useEffect(() => {
     fetch("/api/models")
@@ -254,6 +287,40 @@ export function NodeEditorPanel({
     return 0;
   }, [availableModels, modelId, capability, prompt, imgCount, videoDur]);
 
+  // 轮询任务进度并写回结果（面板打开时用；面板关闭后由画布级轮询器接管）
+  function startJobPolling(jid: string, initialStatus = "QUEUED") {
+    setJobId(jid);
+    setQueuedHint(false);
+    setJobStatus(initialStatus);
+    const startedAt = Date.now();
+    if (pollRef.current) clearInterval(pollRef.current);
+    pollRef.current = setInterval(async () => {
+      const jr = await fetch(`/api/jobs/${jid}`);
+      const jd = await jr.json();
+      const job = jd.job;
+      if (!job) return;
+      setProgress(job.progress);
+      setJobStatus(job.status);
+      // 排队超过 10 秒说明没有 worker 在消费队列，避免一直无声转圈
+      if (job.status === "QUEUED" && Date.now() - startedAt > 10_000) setQueuedHint(true);
+      if (job.status === "SUCCESS") {
+        clearInterval(pollRef.current!);
+        pollRef.current = null;
+        setProgress(null);
+        setQueuedHint(false);
+        appendResult({ assetId: job.result?.assetId, text: job.result?.text });
+        onChange({ activeJobId: null });
+      } else if (job.status === "FAILED" || job.status === "CANCELLED") {
+        clearInterval(pollRef.current!);
+        pollRef.current = null;
+        setProgress(null);
+        setQueuedHint(false);
+        setGenError(job.error || "生成失败");
+        onChange({ activeJobId: null });
+      }
+    }, 1000);
+  }
+
   async function generate() {
     if (!modelId) {
       setGenError("请先选择模型");
@@ -274,7 +341,9 @@ export function NodeEditorPanel({
         if (!["TEXT", "IMAGE", "VIDEO", "AUDIO"].includes(up.data.type)) continue;
         let product = resolveNodeProduct(up);
         if (!nodeHasResult(up)) {
-          const r = await runNodeGeneration(up);
+          // 生成中间节点前，先注入它自己的直接上游产物（文本/参考图/首帧/音色）
+          const ctx = collectDirectUpstream(up.id, nodes, edges);
+          const r = await runNodeGeneration(up, ctx);
           onUpdateNode(up.id, {
             ...(r.assetId ? { resultAssetId: r.assetId } : {}),
             ...(r.text ? { resultText: r.text } : {}),
@@ -283,7 +352,9 @@ export function NodeEditorPanel({
           product = { kind: product.kind, ...r };
         }
         const inEdge = edges.find((e) => e.target === node.id && e.source === up.id);
-        const port = inEdge?.data?.targetPort ?? inEdge?.targetHandle ?? "prompt";
+        // 仅把「直接上游」注入最终目标；传递层级的上游只用于生成中间节点，避免文本越层泄漏
+        if (!inEdge) continue;
+        const port = inEdge.data?.targetPort ?? inEdge.targetHandle ?? "prompt";
         incoming.push({ port, kind: product.kind, text: product.text, assetId: product.assetId });
       }
     } catch (e) {
@@ -307,25 +378,32 @@ export function NodeEditorPanel({
     // 选项唯一权威：清洗提示词中与选项冲突的格式关键词，并注入格式参数
     // 隐藏默认提示词（系统指令）作为前缀/指令拼入（需求 3）。
     const hidden = hiddenPromptFor(type, textMode);
+    // 剥离未解析的 @ 引用文本：节点引用走连线传递；视频/音频引用无法注入内容
+    let genPrompt = prompt;
+    for (const r of refs) {
+      if (r.type === "node" || (r.type === "asset" && (r.kind === "VIDEO" || r.kind === "AUDIO"))) {
+        genPrompt = genPrompt.split(`@${r.name}`).join("");
+      }
+    }
     const corrs: string[] = [];
-    let finalPrompt = prompt;
-    let audioText = prompt; // 音频：待朗读 / 生成正文（不含默认词）
+    let finalPrompt = genPrompt;
+    let audioText = genPrompt; // 音频：待朗读 / 生成正文（不含默认词）
     if (capability === "video") {
       const o = { ratio: videoRatio, seconds: videoDur, resolution: videoRes, camera: videoCamera || undefined };
-      const r = cleanFormatConflicts(prompt, type, o);
+      const r = cleanFormatConflicts(genPrompt, type, o);
       finalPrompt = hidden + r.prompt + (upstreamText.length ? `\n${upstreamText.join("\n")}` : "") + renderFormatSuffix(type, o);
       corrs.push(...r.corrections);
     } else if (capability === "image") {
       const o = { ratio: imgRatio, imageQuality: imgQuality };
-      const r = cleanFormatConflicts(prompt, type, o);
+      const r = cleanFormatConflicts(genPrompt, type, o);
       finalPrompt = hidden + imageQualityPrefix(imgQuality) + r.prompt + (upstreamText.length ? `\n${upstreamText.join("\n")}` : "") + renderFormatSuffix(type, o);
       corrs.push(...r.corrections);
     } else if (capability === "audio") {
-      audioText = prompt + (upstreamText.length ? `\n${upstreamText.join("\n")}` : "");
+      audioText = genPrompt + (upstreamText.length ? `\n${upstreamText.join("\n")}` : "");
       finalPrompt = hidden + audioText;
     } else {
       // 文本：默认词 + 用户描述（不加引导词），再拼上游文本
-      finalPrompt = hidden ? hidden + (prompt ? `\n\n${prompt}` : "") : prompt || "";
+      finalPrompt = hidden ? hidden + (genPrompt ? `\n\n${genPrompt}` : "") : genPrompt || "";
       if (upstreamText.length) {
         finalPrompt = finalPrompt ? `${finalPrompt}\n${upstreamText.join("\n")}` : upstreamText.join("\n");
       }
@@ -364,7 +442,7 @@ export function NodeEditorPanel({
           const dd = await res.json();
           if (!res.ok) throw new Error(dd.error || "提交失败");
           onChange({ activeJobId: dd.job.id });
-          const job = await pollJob(dd.job.id);
+          const job = await pollJob(dd.job.id, { timeoutMs: 10 * 60 * 1000 });
           const assetId = job.result?.assetId;
           if (i === 0) {
             onChange({ modelId });
@@ -454,33 +532,7 @@ export function NodeEditorPanel({
     }
     const jid = data.job.id;
     onChange({ modelId, activeJobId: jid });
-    setJobId(jid);
-    setQueuedHint(false);
-    setJobStatus("QUEUED");
-    const startedAt = Date.now();
-    pollRef.current = setInterval(async () => {
-      const jr = await fetch(`/api/jobs/${jid}`);
-      const jd = await jr.json();
-      const job = jd.job;
-      if (!job) return;
-      setProgress(job.progress);
-      setJobStatus(job.status);
-      // 排队超过 10 秒说明没有 worker 在消费队列，避免一直无声转圈
-      if (job.status === "QUEUED" && Date.now() - startedAt > 10_000) setQueuedHint(true);
-      if (job.status === "SUCCESS") {
-        clearInterval(pollRef.current!);
-        setProgress(null);
-        setQueuedHint(false);
-        appendResult({ assetId: job.result?.assetId, text: job.result?.text });
-        onChange({ activeJobId: null });
-      } else if (job.status === "FAILED" || job.status === "CANCELLED") {
-        clearInterval(pollRef.current!);
-        setProgress(null);
-        setQueuedHint(false);
-        setGenError(job.error || "生成失败");
-        onChange({ activeJobId: null });
-      }
-    }, 1000);
+    startJobPolling(jid);
   }
 
   // 图反推提示词（图生文）：视觉模型看图 → 输出提示词，回填到输入框
@@ -512,7 +564,7 @@ export function NodeEditorPanel({
       });
       const d = await res.json();
       if (!res.ok) throw new Error(d.error || "提交失败");
-      const job = await pollJob(d.job.id);
+      const job = await pollJob(d.job.id, { timeoutMs: 10 * 60 * 1000 });
       const text = (job.result?.text ?? "").replace(/\n\n（本内容由 AI 生成）\s*$/, "");
       if (text) {
         setPrompt(text);
@@ -574,27 +626,47 @@ export function NodeEditorPanel({
     }
   }
 
-  function handlePromptChange(v: string) {
+  function handlePromptChange(v: string, cursor?: number) {
     setPrompt(v);
     onChange({ prompt: v });
-    // 同步引用：@名字 被删除则移除对应引用（按 ID 记录）
-    const still = refs.filter((r) => v.includes(`@${r.name}`));
+    if (typeof cursor === "number") mentionCursorRef.current = cursor;
+    // 同步引用：按「@名字」精确匹配（边界检查，避免 @张三 误匹配 @张三丰）
+    const still = refs.filter((r) => {
+      const i = v.indexOf(`@${r.name}`);
+      if (i < 0) return false;
+      const next = v[i + 1 + r.name.length];
+      return !next || !/[\w\u4e00-\u9fa5]/.test(next);
+    });
     if (still.length !== refs.length) {
       setRefs(still);
       onChange({ refs: still });
     }
     const idx = v.lastIndexOf("@");
     if (idx >= 0 && idx === v.length - 1) {
+      mentionAtRef.current = idx;
       setShowMention(true);
       setMentionFilter("");
-      fetchMentions("");
-    } else if (idx >= 0 && /^[\w\u4e00-\u9fa5]+$/.test(v.slice(idx + 1))) {
-      setShowMention(true);
-      setMentionFilter(v.slice(idx + 1));
-      fetchMentions(v.slice(idx + 1));
+      scheduleFetchMentions("");
+    } else if (idx >= 0) {
+      const token = (v.slice(idx + 1).match(/^[^\s@]*/) ?? [""])[0];
+      if (token) {
+        mentionAtRef.current = idx;
+        setShowMention(true);
+        setMentionFilter(token);
+        scheduleFetchMentions(token);
+      } else {
+        setShowMention(false);
+      }
     } else {
       setShowMention(false);
     }
+  }
+
+  function scheduleFetchMentions(q: string) {
+    if (mentionDebounceRef.current) clearTimeout(mentionDebounceRef.current);
+    mentionDebounceRef.current = setTimeout(() => {
+      void fetchMentions(q);
+    }, 200);
   }
 
   async function fetchMentions(q: string) {
@@ -604,25 +676,37 @@ export function NodeEditorPanel({
     ]);
     const assets = await assetsRes.json().catch(() => ({ assets: [] }));
     const cards = await cardsRes.json().catch(() => ({ cards: [] }));
+    const curType = node.data.type as NodeType;
+    const kw = q.toLowerCase();
+    // 仅列出能连到当前节点的其它节点（避免产生死引用）
     const nodeMentions = nodes
       .filter((n) => n.id !== node.id)
+      .filter((n) => !!defaultTargetPort(n.data.type as NodeType, curType))
       .map((n) => ({
         id: n.id,
         name: (n.data.label as string) || NODE_TYPE_LABELS[n.data.type],
         kind: n.data.type,
         type: "node" as const,
       }));
+    const matchedCards = (cards.cards ?? []).filter(
+      (c: any) => !kw || String(c.name ?? "").toLowerCase().includes(kw),
+    );
     setMentions([
       ...nodeMentions,
       ...(assets.assets ?? []).map((a: any) => ({ id: a.id, name: a.name, kind: a.kind, type: "asset" as const })),
-      ...(cards.cards ?? []).map((c: any) => ({ id: c.id, name: c.name, kind: c.type, type: "card" as const })),
+      ...matchedCards.map((c: any) => ({ id: c.id, name: c.name, kind: c.type, type: "card" as const })),
     ]);
   }
 
   function insertMention(item: RefItem) {
-    const idx = prompt.lastIndexOf("@");
-    const before = idx >= 0 ? prompt.slice(0, idx) : prompt;
-    const next = before + `@${item.name}`;
+    const at = mentionAtRef.current >= 0 ? mentionAtRef.current : prompt.lastIndexOf("@");
+    const before = at >= 0 ? prompt.slice(0, at) : prompt;
+    const after = at >= 0 ? prompt.slice(at + 1) : "";
+    // 保留 @ 之后、光标之后的尾部文本（支持在提示词中间插入）
+    const cursor = mentionCursorRef.current >= 0 ? mentionCursorRef.current : prompt.length;
+    const filterLen = Math.max(0, cursor - at - 1);
+    const tail = after.slice(filterLen);
+    const next = before + `@${item.name}` + tail;
     setPrompt(next);
     onChange({ prompt: next });
     setShowMention(false);
@@ -731,7 +815,7 @@ export function NodeEditorPanel({
       <div className="relative">
         <textarea
           value={prompt}
-          onChange={(e) => handlePromptChange(e.target.value)}
+          onChange={(e) => handlePromptChange(e.target.value, e.target.selectionStart ?? undefined)}
           placeholder="输入提示词，输入 @ 引用素材或卡"
           rows={3}
           className="w-full resize-y rounded-lg border border-ink-200 bg-ink-50 px-3 py-2 text-sm outline-none focus:border-brand"
@@ -1176,7 +1260,7 @@ export function NodeEditorPanel({
             </div>
             <textarea
               value={prompt}
-              onChange={(e) => handlePromptChange(e.target.value)}
+              onChange={(e) => handlePromptChange(e.target.value, e.target.selectionStart ?? undefined)}
               placeholder="输入提示词，输入 @ 引用素材或卡"
               className="flex-1 resize-none rounded-lg border border-ink-200 bg-ink-50 px-3 py-2 text-sm outline-none focus:border-brand"
             />

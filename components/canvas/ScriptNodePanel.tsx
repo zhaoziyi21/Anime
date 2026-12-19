@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { X, Wand2, RefreshCw, Trash2, Play, Download, Film, Clapperboard, AudioLines } from "lucide-react";
+import { X, Wand2, RefreshCw, Loader2, Trash2, Play, Download, Film, Clapperboard, AudioLines } from "lucide-react";
 import type { CanvasRFNode } from "@/lib/canvasTypes";
 import {
   normalizeShots,
@@ -19,7 +19,14 @@ import {
 type Model = { id: string; name: string; capability: string; mock?: boolean };
 type Stage = "image" | "video" | "audio";
 
-async function pollJob(jobId: string) {
+const EXPORT_RATIOS: Record<string, { width: number; height: number }> = {
+  "16:9": { width: 1280, height: 720 },
+  "9:16": { width: 720, height: 1280 },
+  "1:1": { width: 720, height: 720 },
+};
+
+async function pollJob(jobId: string, opts?: { timeoutMs?: number }) {
+  const deadline = opts?.timeoutMs ? Date.now() + opts.timeoutMs : 0;
   for (;;) {
     const res = await fetch(`/api/jobs/${jobId}`);
     const d = await res.json();
@@ -28,6 +35,9 @@ async function pollJob(jobId: string) {
     if (job.status === "SUCCESS") return job;
     if (job.status === "FAILED" || job.status === "CANCELLED") {
       throw new Error(job.error || "生成失败");
+    }
+    if (deadline && Date.now() > deadline) {
+      throw new Error("任务超时，请确认 worker 是否运行");
     }
     await new Promise((r) => setTimeout(r, 1000));
   }
@@ -72,9 +82,11 @@ export function ScriptNodePanel({
   const [genProgress, setGenProgress] = useState<string>("");
   const [exporting, setExporting] = useState(false);
   const [noSubtitle, setNoSubtitle] = useState(false);
+  const [exportRatio, setExportRatio] = useState("16:9");
   const [exportAssetId, setExportAssetId] = useState<string | null>(null);
   const [zipAssetId, setZipAssetId] = useState<string | null>(null);
   const [exportError, setExportError] = useState("");
+  const [syncingIdx, setSyncingIdx] = useState<number | null>(null);
 
   useEffect(() => {
     fetch("/api/models")
@@ -91,6 +103,34 @@ export function ScriptNodePanel({
       }),
     ).then((entries) => setBindCards(Object.fromEntries(entries)));
   }, []);
+
+  // 恢复持久化的一致性绑定
+  useEffect(() => {
+    const b = node.data.bindings as Record<string, unknown> | undefined;
+    setBindRole((b?.roleCardIds as string[] | undefined) ?? []);
+    setBindScene((b?.sceneCardIds as string[] | undefined) ?? []);
+    setBindItem((b?.itemCardIds as string[] | undefined) ?? []);
+    setBindStyle((b?.styleCardId as string | undefined) ?? "");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [node.id]);
+
+  // 绑定变更即持久化（跳过首次挂载，避免用默认值覆盖已存值）
+  const bindMounted = useRef(false);
+  useEffect(() => {
+    if (!bindMounted.current) {
+      bindMounted.current = true;
+      return;
+    }
+    onChange({
+      bindings: {
+        roleCardIds: bindRole,
+        sceneCardIds: bindScene,
+        itemCardIds: bindItem,
+        styleCardId: bindStyle || undefined,
+      },
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [bindRole, bindScene, bindItem, bindStyle]);
 
   const textModels = models.filter((m) => m.capability === "text");
   const imageModels = models.filter((m) => m.capability === "image");
@@ -203,6 +243,8 @@ export function ScriptNodePanel({
   }
 
   function resync(index: number) {
+    setSyncingIdx(index);
+    window.setTimeout(() => setSyncingIdx(null), 1600);
     const next = shots.map((s, i) => (i === index ? markPromptSynced({ ...s }) : s));
     persist(next);
   }
@@ -374,6 +416,7 @@ export function ScriptNodePanel({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           title: (node.data.label as string) || "成片",
+          ...(EXPORT_RATIOS[exportRatio] ?? EXPORT_RATIOS["16:9"]),
           clips,
           voice,
           burnSubtitle: !noSubtitle,
@@ -483,6 +526,18 @@ export function ScriptNodePanel({
               >
                 <Play className="h-3.5 w-3.5" /> 一键生成全部
               </button>
+              <select
+                value={exportRatio}
+                onChange={(e) => setExportRatio(e.target.value)}
+                className="rounded-lg border border-ink-200 bg-ink-50 px-2 py-1.5 text-xs outline-none"
+                title="导出画幅"
+              >
+                {Object.keys(EXPORT_RATIOS).map((r) => (
+                  <option key={r} value={r}>
+                    {r}
+                  </option>
+                ))}
+              </select>
               <label className="flex items-center gap-1 text-xs text-ink-500">
                 <input type="checkbox" checked={noSubtitle} onChange={(e) => setNoSubtitle(e.target.checked)} />
                 去掉字幕
@@ -670,7 +725,11 @@ export function ScriptNodePanel({
                             title="按分镜信息重新合成"
                             className="self-start rounded p-1 text-ink-400 hover:bg-ink-50 hover:text-brand"
                           >
-                            <RefreshCw className="h-3.5 w-3.5" />
+                            {syncingIdx === i ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <RefreshCw className="h-3.5 w-3.5" />
+                            )}
                           </button>
                         </div>
                         {dirty && (

@@ -39,12 +39,12 @@ export function LoginForm() {
   }
 
   return (
-    <div className="w-full max-w-sm rounded-2xl border border-ink-200 bg-white p-8 shadow-soft">
+    <div className="w-full max-w-sm rounded-2xl border-2 border-ink-200 bg-white p-8 shadow-soft">
       <div className="mb-8 text-center">
-        <div className="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-xl bg-brand text-lg font-semibold text-white">
+        <div className="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-xl bg-brand text-lg font-semibold text-white shadow-soft">
           漫
         </div>
-        <h1 className="text-xl font-semibold text-ink-900">登录 Anime AI</h1>
+        <h1 className="font-display text-2xl font-semibold text-ink-900">登录 Anime AI</h1>
         <p className="mt-1 text-sm text-ink-500">AI 漫剧制作系统</p>
       </div>
 
@@ -88,7 +88,7 @@ export function LoginForm() {
         <button
           type="submit"
           disabled={loading}
-          className="w-full rounded-lg bg-brand py-2.5 text-sm font-medium text-white transition hover:bg-brand-600 disabled:opacity-50"
+          className="btn-elastic w-full rounded-lg bg-brand py-2.5 text-sm font-medium text-white shadow-soft transition hover:bg-brand-600 disabled:opacity-50"
         >
           {loading ? "登录中…" : "登录"}
         </button>

@@ -338,8 +338,11 @@ export function ProjectsClient() {
       {loading ? (
         <div className="py-20 text-center text-sm text-ink-400">加载中…</div>
       ) : projects.length === 0 ? (
-        <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-ink-200 bg-white py-20 text-center">
-          <p className="text-sm text-ink-400">
+        <div className="flex flex-col items-center justify-center rounded-2xl border-2 border-dashed border-ink-200 bg-white py-20 text-center">
+          <p className="font-display text-2xl text-brand/40">
+            {trashMode ? "清空啦！" : "开镜！"}
+          </p>
+          <p className="mt-2 text-sm text-ink-400">
             {trashMode ? "回收站为空" : "还没有项目"}
           </p>
           <p className="mt-1 text-xs text-ink-300">

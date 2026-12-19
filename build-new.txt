@@ -1,0 +1,89 @@
+   ▲ Next.js 15.5.29
+   - Environments: .env.local, .env
+
+   Creating an optimized production build ...
+ ✓ Compiled successfully in 3.4s
+   Linting and checking validity of types ...
+   Collecting page data ...
+   Generating static pages (0/41) ...
+   Generating static pages (10/41) 
+   Generating static pages (20/41) 
+   Generating static pages (30/41) 
+ ✓ Generating static pages (41/41)
+   Finalizing page optimization ...
+   Collecting build traces ...
+
+Route (app)                                 Size  First Load JS
+┌ ƒ /                                    1.22 kB         110 kB
+├ ○ /_not-found                            998 B         104 kB
+├ ƒ /about                                 165 B         106 kB
+├ ƒ /admin                               3.38 kB         106 kB
+├ ƒ /api/admin/orders                      244 B         103 kB
+├ ƒ /api/admin/orders/[id]/confirm         244 B         103 kB
+├ ƒ /api/admin/pay-qr                      244 B         103 kB
+├ ƒ /api/admin/users                       244 B         103 kB
+├ ƒ /api/admin/users/[id]/reset            244 B         103 kB
+├ ƒ /api/assets                            244 B         103 kB
+├ ƒ /api/assets/[id]                       244 B         103 kB
+├ ƒ /api/assets/[id]/download              244 B         103 kB
+├ ƒ /api/assets/text                       244 B         103 kB
+├ ƒ /api/auth/login                        244 B         103 kB
+├ ƒ /api/auth/logout                       244 B         103 kB
+├ ƒ /api/auth/register                     244 B         103 kB
+├ ƒ /api/canvases/[id]                     244 B         103 kB
+├ ƒ /api/canvases/[id]/state               244 B         103 kB
+├ ƒ /api/cards                             244 B         103 kB
+├ ƒ /api/cards/[id]                        244 B         103 kB
+├ ƒ /api/cards/media                       244 B         103 kB
+├ ƒ /api/categories                        244 B         103 kB
+├ ƒ /api/export                            244 B         103 kB
+├ ƒ /api/files/[assetId]                   244 B         103 kB
+├ ƒ /api/folders                           244 B         103 kB
+├ ƒ /api/folders/[id]                      244 B         103 kB
+├ ƒ /api/generate                          244 B         103 kB
+├ ƒ /api/jobs                              244 B         103 kB
+├ ƒ /api/jobs/[id]                         244 B         103 kB
+├ ƒ /api/me                                244 B         103 kB
+├ ƒ /api/models                            244 B         103 kB
+├ ƒ /api/pay-qr                            244 B         103 kB
+├ ƒ /api/pay-qr/[method]                   244 B         103 kB
+├ ƒ /api/projects                          244 B         103 kB
+├ ƒ /api/projects/[id]                     244 B         103 kB
+├ ƒ /api/projects/[id]/canvases            244 B         103 kB
+├ ƒ /api/projects/[id]/copy                244 B         103 kB
+├ ƒ /api/projects/[id]/permanent           244 B         103 kB
+├ ƒ /api/projects/[id]/restore             244 B         103 kB
+├ ƒ /api/projects/batch                    244 B         103 kB
+├ ƒ /api/projects/trash                    244 B         103 kB
+├ ƒ /api/recharge/orders                   244 B         103 kB
+├ ƒ /api/recharge/orders/[id]/submit       244 B         103 kB
+├ ƒ /api/stats                             244 B         103 kB
+├ ƒ /api/templates                         244 B         103 kB
+├ ƒ /api/templates/import                  244 B         103 kB
+├ ƒ /api/works                             244 B         103 kB
+├ ƒ /api/works/[id]                        244 B         103 kB
+├ ƒ /api/works/[id]/favorite               244 B         103 kB
+├ ƒ /api/works/[id]/media                  244 B         103 kB
+├ ƒ /api/works/mine                        244 B         103 kB
+├ ƒ /assets                              26.5 kB         129 kB
+├ ƒ /canvas/[canvasId]                   92.6 kB         195 kB
+├ ○ /forgot-password                     1.22 kB         107 kB
+├ ƒ /home                                1.59 kB         111 kB
+├ ○ /login                               2.43 kB         109 kB
+├ ƒ /profile                             1.22 kB         107 kB
+├ ƒ /projects                            4.91 kB         108 kB
+├ ○ /register                            2.55 kB         109 kB
+├ ƒ /shop                                 3.3 kB         106 kB
+├ ƒ /stats                               1.23 kB         104 kB
+└ ƒ /works                               4.78 kB         111 kB
++ First Load JS shared by all             103 kB
+  ├ chunks/1255-b84741b894bb9354.js      46.6 kB
+  ├ chunks/4bd1b696-f785427dddbba9fb.js  54.2 kB
+  └ other shared chunks (total)          2.01 kB
+
+
+ƒ Middleware                             39.7 kB
+
+○  (Static)   prerendered as static content
+ƒ  (Dynamic)  server-rendered on demand
+

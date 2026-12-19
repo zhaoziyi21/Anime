@@ -70,8 +70,9 @@ export function PlazaClient() {
       </div>
 
       {works.length === 0 ? (
-        <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-ink-200 bg-white py-16 text-center">
-          <p className="text-sm text-ink-400">暂无公开作品</p>
+        <div className="flex flex-col items-center justify-center rounded-2xl border-2 border-dashed border-ink-200 bg-white py-16 text-center">
+          <p className="font-display text-2xl text-brand/40">空空如也！</p>
+          <p className="mt-2 text-sm text-ink-400">暂无公开作品</p>
         </div>
       ) : (
         <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-4">

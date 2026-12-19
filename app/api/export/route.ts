@@ -19,6 +19,9 @@ const bgmSchema = z.object({
   loop: z.boolean().optional(),
   fadeIn: z.number().min(0).max(60).optional(),
   fadeOut: z.number().min(0).max(60).optional(),
+  startTime: z.number().min(0).optional(),
+  duration: z.number().min(0.1).max(600).optional(),
+  sourceStart: z.number().min(0).optional(),
 });
 
 const audioClipSchema = z.object({
@@ -36,6 +39,7 @@ const schema = z.object({
   voice: z.array(audioClipSchema).optional(),
   sfx: z.array(audioClipSchema).optional(),
   bgm: z.array(bgmSchema).optional(),
+  burnSubtitle: z.boolean().optional(),
 });
 
 export async function POST(req: Request) {

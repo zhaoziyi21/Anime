@@ -44,6 +44,7 @@ export const NODE_INPUTS: Record<NodeType, InputPort[]> = {
     { id: "voice", label: "对白", accepts: ["audio"] },
     { id: "sfx", label: "音效", accepts: ["audio"] },
     { id: "bgm", label: "BGM", accepts: ["audio"] },
+    { id: "shots", label: "分镜", accepts: ["shots"] },
   ],
 };
 
@@ -51,11 +52,11 @@ export const OUTPUT_PORT_ID = "output";
 
 // 端口颜色（按产物类型，用于 handle 与连线）
 export const PORT_COLORS: Record<PortKind, string> = {
-  text: "#0ea5e9",
-  image: "#8b5cf6",
-  video: "#f43f5e",
-  audio: "#10b981",
-  shots: "#c96442",
+  text: "#7E9CB8",
+  image: "#A79DA9",
+  video: "#D98B8B",
+  audio: "#6FA287",
+  shots: "#6E7F8F",
 };
 
 // 判断「源节点 → 目标节点的某输入口」是否可连

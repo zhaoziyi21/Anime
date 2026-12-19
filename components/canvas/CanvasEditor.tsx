@@ -17,6 +17,7 @@ import {
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
 import {
+  Check,
   ChevronDown,
   Plus,
   ShoppingBag,
@@ -39,9 +40,27 @@ import { EditorNodePanel } from "./EditorNodePanel";
 import { AssetsPanel } from "./AssetsPanel";
 import { LibraryPanel } from "./LibraryPanel";
 import { PublishDialog } from "@/components/works/PublishDialog";
+import { Magnetic } from "@/components/ui/Magnetic";
 
 const nodeTypes = { base: NodeView };
 const edgeTypes = { base: EdgeView };
+
+// 只允许单一来源的输入口（首帧/尾帧/音色）：已有一条时拒绝再连
+const EXCLUSIVE_PORTS = new Set(["firstFrame", "lastFrame", "voice"]);
+
+// 新增 source→target 边是否会成环：判断 target 能否沿现有边到达 source
+function wouldCreateCycle(source: string, target: string, edges: CanvasRFEdge[]): boolean {
+  const stack = [target];
+  const seen = new Set<string>();
+  while (stack.length) {
+    const cur = stack.pop()!;
+    if (cur === source) return true;
+    if (seen.has(cur)) continue;
+    seen.add(cur);
+    for (const e of edges) if (e.source === cur) stack.push(e.target);
+  }
+  return false;
+}
 
 // 节点按类型自动编号：取当前画布同类节点 label 中「类型名+数字」的最大值 + 1
 function nextNodeLabel(type: NodeType, nodes: CanvasRFNode[]): string {
@@ -76,6 +95,8 @@ export function CanvasEditor({ canvasId }: { canvasId: string }) {
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState(false);
   const [publishing, setPublishing] = useState(false);
+  const [savePulse, setSavePulse] = useState(false);
+  const [shakeDel, setShakeDel] = useState(false);
 
   const nodesRef = useRef(nodes);
   const edgesRef = useRef(edges);
@@ -200,13 +221,22 @@ export function CanvasEditor({ canvasId }: { canvasId: string }) {
     }
   }, [projectId]);
 
-  // 离开前保存
+  // 离开/隐藏页面前保存（pagehide + visibilitychange 比 beforeunload 更可靠）
   useEffect(() => {
-    const handler = () => {
+    const flush = () => {
       if (dirtyRef.current) void saveNow();
     };
-    window.addEventListener("beforeunload", handler);
-    return () => window.removeEventListener("beforeunload", handler);
+    const onVis = () => {
+      if (document.visibilityState === "hidden") flush();
+    };
+    window.addEventListener("pagehide", flush);
+    window.addEventListener("visibilitychange", onVis);
+    window.addEventListener("beforeunload", flush);
+    return () => {
+      window.removeEventListener("pagehide", flush);
+      window.removeEventListener("visibilitychange", onVis);
+      window.removeEventListener("beforeunload", flush);
+    };
   }, [saveNow]);
 
   // 选中节点变化同步到 ref（供画布级轮询器读取最新选中）
@@ -249,9 +279,28 @@ export function CanvasEditor({ canvasId }: { canvasId: string }) {
                 ...(assetId ? { resultAssetId: assetId } : {}),
                 ...(text ? { resultText: text } : {}),
                 activeJobId: null,
+                activeJobProgress: null,
+                activeJobStatus: "",
               });
             } else if (job.status === "FAILED" || job.status === "CANCELLED") {
-              updateNodeData(n.id, { activeJobId: null });
+              updateNodeData(n.id, {
+                activeJobId: null,
+                activeJobProgress: null,
+                activeJobStatus: "",
+              });
+            } else {
+              // 运行中/排队：静默写回进度（不推撤销栈、不触发保存），
+              // 供节点卡片在面板关闭后继续展示进度条
+              const progress = typeof job.progress === "number" ? job.progress : null;
+              const next = nodesRef.current.map((x) =>
+                x.id === n.id
+                  ? {
+                      ...x,
+                      data: { ...x.data, activeJobProgress: progress, activeJobStatus: job.status },
+                    }
+                  : x,
+              );
+              setNodesAndRef(next);
             }
           })
           .catch(() => {});
@@ -280,10 +329,26 @@ export function CanvasEditor({ canvasId }: { canvasId: string }) {
     const sourceNode = nodesRef.current.find((n) => n.id === conn.source);
     const targetNode = nodesRef.current.find((n) => n.id === conn.target);
     if (!sourceNode || !targetNode) return;
+    if (conn.source === conn.target) return; // 自环
     const sourcePort = conn.sourceHandle ?? OUTPUT_PORT_ID;
     const targetPort = conn.targetHandle ?? "";
     // 类型不匹配：拒绝连线
     if (!isConnectable(sourceNode.data.type, targetNode.data.type, targetPort)) return;
+    // 重复边：同一源→同一目标→同一输入口只保留一条
+    const dup = edgesRef.current.some(
+      (e) => e.source === conn.source && e.target === conn.target && e.data?.targetPort === targetPort,
+    );
+    if (dup) return;
+    // 独占口（首帧/尾帧/音色）只允许单一来源
+    if (EXCLUSIVE_PORTS.has(targetPort)) {
+      const occupied = edgesRef.current.some(
+        (e) => e.target === conn.target && e.data?.targetPort === targetPort,
+      );
+      if (occupied) return;
+    }
+    // 多节点环检测：成环则拒绝
+    if (wouldCreateCycle(conn.source, conn.target, edgesRef.current)) return;
+
     const edge: CanvasRFEdge = {
       id: randomUUID(),
       source: conn.source,
@@ -294,6 +359,30 @@ export function CanvasEditor({ canvasId }: { canvasId: string }) {
       data: { sourcePort, targetPort },
     };
     const next = [...edgesRef.current, edge];
+    setEdgesAndRef(next);
+    commit(nodesRef.current, next);
+  }
+
+  function onReconnect(oldEdge: CanvasRFEdge, conn: Connection) {
+    const sourceNode = nodesRef.current.find((n) => n.id === conn.source);
+    const targetNode = nodesRef.current.find((n) => n.id === conn.target);
+    if (!sourceNode || !targetNode) return;
+    if (conn.source === conn.target) return;
+    const sourcePort = conn.sourceHandle ?? oldEdge.data?.sourcePort ?? OUTPUT_PORT_ID;
+    const targetPort = conn.targetHandle ?? "";
+    if (!isConnectable(sourceNode.data.type, targetNode.data.type, targetPort)) return;
+    if (EXCLUSIVE_PORTS.has(targetPort)) {
+      const occupied = edgesRef.current.some(
+        (e) => e.id !== oldEdge.id && e.target === conn.target && e.data?.targetPort === targetPort,
+      );
+      if (occupied) return;
+    }
+    if (wouldCreateCycle(conn.source, conn.target, edgesRef.current.filter((e) => e.id !== oldEdge.id))) return;
+    const next = edgesRef.current.map((e) =>
+      e.id === oldEdge.id
+        ? { ...e, source: conn.source, target: conn.target, sourceHandle: sourcePort, targetHandle: targetPort || undefined, data: { ...(e.data ?? {}), sourcePort, targetPort } }
+        : e,
+    );
     setEdgesAndRef(next);
     commit(nodesRef.current, next);
   }
@@ -599,13 +688,30 @@ export function CanvasEditor({ canvasId }: { canvasId: string }) {
           <button onClick={redo} className="rounded p-1.5 text-ink-500 hover:bg-ink-50" title="重做 Ctrl+Shift+Z">
             <Redo2 className="h-4 w-4" />
           </button>
-          <button onClick={() => void saveNow()} className="rounded p-1.5 text-ink-500 hover:bg-ink-50" title="保存 Ctrl+S">
-            <Save className="h-4 w-4" />
+          <button
+            onClick={() => {
+              void saveNow();
+              setSavePulse(true);
+              window.setTimeout(() => setSavePulse(false), 1200);
+            }}
+            className={`rounded p-1.5 transition ${
+              savePulse ? "bg-emerald-50 text-emerald-600" : "text-ink-500 hover:bg-ink-50"
+            }`}
+            title="保存 Ctrl+S"
+          >
+            {savePulse ? <Check className="h-4 w-4 animate-pop" /> : <Save className="h-4 w-4" />}
           </button>
           <button
-            onClick={deleteSelected}
+            onClick={() => {
+              if (shakeDel) return;
+              setShakeDel(true);
+              window.setTimeout(() => setShakeDel(false), 200);
+              deleteSelected();
+            }}
             disabled={!selectedId && !selectedEdgeId}
-            className="rounded p-1.5 text-ink-500 hover:bg-red-50 hover:text-red-600 disabled:cursor-not-allowed disabled:opacity-40"
+            className={`rounded p-1.5 disabled:cursor-not-allowed disabled:opacity-40 ${
+              shakeDel ? "animate-shake text-red-500" : "text-ink-500 hover:bg-red-50 hover:text-red-600"
+            }`}
             title="删除所选节点或连线（Delete）"
           >
             <Trash2 className="h-4 w-4" />
@@ -645,6 +751,7 @@ export function CanvasEditor({ canvasId }: { canvasId: string }) {
             onNodesChange={onNodesChange}
             onEdgesChange={onEdgesChange}
             onConnect={onConnect}
+            onReconnect={onReconnect}
             onNodeClick={onNodeClick}
             onNodeDragStart={onNodeDragStart}
             onNodeDragStop={onNodeDragStop}
@@ -657,7 +764,7 @@ export function CanvasEditor({ canvasId }: { canvasId: string }) {
             minZoom={0.2}
             maxZoom={2}
           >
-            <Background variant={BackgroundVariant.Dots} gap={22} size={1.5} color="#d8d5cd" />
+            <Background variant={BackgroundVariant.Dots} gap={22} size={1.5} color="#4a443d" />
             <Controls />
           </ReactFlow>
         )}
@@ -706,19 +813,21 @@ export function CanvasEditor({ canvasId }: { canvasId: string }) {
 
       {/* 底部面板 */}
       <div className="absolute bottom-3 left-1/2 -translate-x-1/2">
-        <div className="flex overflow-hidden rounded-xl border border-ink-200 bg-white shadow-soft">
-          {(["nodes", "assets", "library"] as PanelKey[]).map((p) => (
-            <button
-              key={p}
-              onClick={() => setPanel(p)}
-              className={`px-4 py-2 text-sm transition ${
-                panel === p ? "bg-brand text-white" : "text-ink-600 hover:bg-ink-50"
-              }`}
-            >
-              {p === "nodes" ? "节点" : p === "assets" ? "资产" : "素材库"}
-            </button>
-          ))}
-        </div>
+        <Magnetic>
+          <div className="flex overflow-hidden rounded-xl border border-ink-200 bg-white shadow-soft">
+            {(["nodes", "assets", "library"] as PanelKey[]).map((p) => (
+              <button
+                key={p}
+                onClick={() => setPanel(p)}
+                className={`px-4 py-2 text-sm transition ${
+                  panel === p ? "bg-brand text-white" : "text-ink-600 hover:bg-ink-50"
+                }`}
+              >
+                {p === "nodes" ? "节点" : p === "assets" ? "资产" : "素材库"}
+              </button>
+            ))}
+          </div>
+        </Magnetic>
       </div>
 
       {/* 面板内容 */}

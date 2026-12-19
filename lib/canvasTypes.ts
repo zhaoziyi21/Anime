@@ -10,6 +10,9 @@ export type CanvasNodeData = {
   resultAssetId?: string;
   cardId?: string;
   results?: NodeResult[];
+  activeJobId?: string;
+  activeJobProgress?: number | null;
+  activeJobStatus?: string;
   [key: string]: unknown;
 };
 

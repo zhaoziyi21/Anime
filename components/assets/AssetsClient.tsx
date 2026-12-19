@@ -202,8 +202,9 @@ export function AssetsClient() {
       {loading ? (
         <div className="py-20 text-center text-sm text-ink-400">加载中…</div>
       ) : assets.length === 0 ? (
-        <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-ink-200 bg-white py-20 text-center">
-          <p className="text-sm text-ink-400">暂无资产</p>
+        <div className="flex flex-col items-center justify-center rounded-2xl border-2 border-dashed border-ink-200 bg-white py-20 text-center">
+          <p className="font-display text-2xl text-brand/40">空空如也！</p>
+          <p className="mt-2 text-sm text-ink-400">暂无资产</p>
           <p className="mt-1 text-xs text-ink-300">
             支持 jpg / jpeg / png / webp / mp4 / mp3 / txt / srt，单文件 ≤ 200MB
           </p>

@@ -101,9 +101,15 @@ export async function resolveBindings(
   collect(itemIds);
   collect(styleIds);
 
-  // 首帧锁脸：首个角色卡首图
-  const firstRole = cards.find((c) => c.type === CardType.ROLE && roleIds.includes(c.id));
-  const firstRoleImg = firstRole?.images[0];
+  // 首帧锁脸：按用户绑定顺序取第一个「角色卡且有图」的卡（不再依赖 DB 返回顺序）
+  let firstRoleImg: { asset: { id: string } } | undefined;
+  for (const id of roleIds) {
+    const c = byId.get(id);
+    if (c?.type === CardType.ROLE && c.images[0]) {
+      firstRoleImg = c.images[0];
+      break;
+    }
+  }
   if (firstRoleImg) result.firstFrameUrl = `/api/files/${firstRoleImg.asset.id}`;
 
   result.textPrefix = lines.join("\n");
@@ -146,8 +152,13 @@ export async function resolveReferences(
       } else if (a.kind === "TEXT") {
         const content = await readFile(absPath(a.path), "utf8").catch(() => "");
         if (content) lines.push(`素材「${a.name}」：${content.slice(0, 2000)}`);
+      } else if (a.kind === "VIDEO") {
+        // 视频无法注入画面内容，仅注入名称供模型知晓存在该参考
+        lines.push(`视频素材「${a.name}」`);
+      } else if (a.kind === "AUDIO") {
+        // 音频无法注入声音内容，仅注入名称供模型知晓存在该参考
+        lines.push(`音频素材「${a.name}」`);
       }
-      // 视频/音频引用无法注入内容，仅名字由 prompt 中的 @ 文本承载
     }
   }
 

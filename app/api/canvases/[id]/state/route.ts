@@ -2,7 +2,8 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { db } from "@/lib/db";
 import { requireUser, jsonError } from "@/lib/api";
-import { NODE_TYPES } from "@/lib/nodeTypes";
+import { NODE_TYPES, type NodeType } from "@/lib/nodeTypes";
+import { isConnectable } from "@/lib/nodePorts";
 
 const nodeSchema = z.object({
   id: z.string().min(1),
@@ -47,40 +48,46 @@ export async function PUT(
 
   const { nodes, edges } = parsed.data;
 
-  // 节点引用一致性：边只保留两端节点都存在的
+  // 节点引用一致性：边只保留两端节点都存在、且端口类型兼容的
   const nodeIds = new Set(nodes.map((n) => n.id));
-  const validEdges = edges.filter(
-    (e) => nodeIds.has(e.source) && nodeIds.has(e.target),
-  );
+  const typeById = new Map(nodes.map((n) => [n.id, n.type as NodeType]));
+  const validEdges = edges.filter((e) => {
+    if (!nodeIds.has(e.source) || !nodeIds.has(e.target)) return false;
+    const st = typeById.get(e.source);
+    const tt = typeById.get(e.target);
+    const port = (e.data?.targetPort as string | undefined) ?? "";
+    return !!st && !!tt && isConnectable(st, tt, port);
+  });
 
-  await db.$transaction([
-    db.canvasNode.deleteMany({ where: { canvasId: id } }),
-    db.canvasEdge.deleteMany({ where: { canvasId: id } }),
-  ]);
+  // 删旧 + 建新放在同一事务内，避免中途失败导致画布被清空
+  await db.$transaction(async (tx) => {
+    await tx.canvasNode.deleteMany({ where: { canvasId: id } });
+    await tx.canvasEdge.deleteMany({ where: { canvasId: id } });
 
-  if (nodes.length) {
-    await db.canvasNode.createMany({
-      data: nodes.map((n) => ({
-        id: n.id,
-        canvasId: id,
-        type: n.type,
-        positionX: n.position.x,
-        positionY: n.position.y,
-        data: JSON.stringify(n.data ?? {}),
-      })),
-    });
-  }
-  if (validEdges.length) {
-    await db.canvasEdge.createMany({
-      data: validEdges.map((e) => ({
-        id: e.id,
-        canvasId: id,
-        source: e.source,
-        target: e.target,
-        data: JSON.stringify(e.data ?? {}),
-      })),
-    });
-  }
+    if (nodes.length) {
+      await tx.canvasNode.createMany({
+        data: nodes.map((n) => ({
+          id: n.id,
+          canvasId: id,
+          type: n.type,
+          positionX: n.position.x,
+          positionY: n.position.y,
+          data: JSON.stringify(n.data ?? {}),
+        })),
+      });
+    }
+    if (validEdges.length) {
+      await tx.canvasEdge.createMany({
+        data: validEdges.map((e) => ({
+          id: e.id,
+          canvasId: id,
+          source: e.source,
+          target: e.target,
+          data: JSON.stringify(e.data ?? {}),
+        })),
+      });
+    }
+  });
 
   return NextResponse.json({ ok: true, savedAt: new Date().toISOString() });
 }
