@@ -23,7 +23,8 @@ export type TimelineClip = {
   duration: number; // 时间轴上的长度（秒）
   sourceStart: number; // 源素材裁剪起点（秒）
   sourceDuration?: number; // 源素材可用时长（若已知，视频可省略，导出时再探）
-  subtitle?: string;
+  subtitle?: string; // 旧数据兼容：片段级字幕（已迁移到独立字幕轨，新数据不再写入）
+  muted?: boolean; // 视频片段：true 表示导出时去掉该段原声
   volume?: number; // 0..1（A3 BGM 用）
   loop?: boolean; // A3 BGM 用
   fadeIn?: number; // 秒
@@ -33,15 +34,24 @@ export type TimelineClip = {
   autoFill?: boolean; // A3 BGM 用：true 表示随 V 轨总长自动铺满，用户改起止后置 false
 };
 
+// 独立字幕轨的一条字幕（绝对时间定位）。
+export type SubtitleCue = {
+  id: string;
+  text: string;
+  startTime: number; // 时间轴起点（秒）
+  duration: number; // 时长（秒）
+};
+
 export type Timeline = {
   version: 2;
   tracks: Record<TrackId, TimelineClip[]>;
+  subtitles: SubtitleCue[];
 };
 
 export const TRACK_IDS: TrackId[] = ["V", "A1", "A2", "A3"];
 
 export function emptyTimeline(): Timeline {
-  return { version: 2, tracks: { V: [], A1: [], A2: [], A3: [] } };
+  return { version: 2, tracks: { V: [], A1: [], A2: [], A3: [] }, subtitles: [] };
 }
 
 // ---- 时间工具 ----
@@ -95,7 +105,7 @@ export function sortTracks(tl: Timeline): Timeline {
   for (const id of TRACK_IDS) {
     tracks[id] = [...tl.tracks[id]].sort((a, b) => a.startTime - b.startTime);
   }
-  return { version: 2, tracks };
+  return { version: 2, tracks, subtitles: tl.subtitles };
 }
 
 // 把片段裁剪到 [rangeStart, rangeEnd]，返回相对 range 起点的新片段；无交集返回 null。
@@ -125,21 +135,40 @@ export function migrateEditorData(raw: unknown): Timeline {
   const r = raw as {
     version?: unknown;
     tracks?: unknown;
+    subtitles?: unknown;
     clips?: unknown;
     bgm?: unknown;
   };
 
-  // 已经是 v2：容错合并，保证四轨齐全。
+  // 已经是 v2：容错合并，保证四轨齐全；同时把旧的片段级 subtitle 迁移到独立字幕轨。
   if (r.version === 2 && r.tracks && typeof r.tracks === "object") {
     const t = r.tracks as Partial<Record<TrackId, TimelineClip[]>>;
+    const legacyCues: SubtitleCue[] = [];
+    const Vraw = Array.isArray(t.V) ? t.V : [];
+    const V = Vraw.map((c) => {
+      if (typeof c.subtitle === "string" && c.subtitle.trim()) {
+        legacyCues.push({
+          id: randomUUID(),
+          text: c.subtitle.trim(),
+          startTime: c.startTime ?? 0,
+          duration: c.duration ?? 1,
+        });
+        const next = { ...c };
+        delete next.subtitle;
+        return next;
+      }
+      return c;
+    });
+    const existing = Array.isArray(r.subtitles) ? (r.subtitles as SubtitleCue[]) : [];
     return {
       version: 2,
       tracks: {
-        V: Array.isArray(t.V) ? t.V : [],
+        V,
         A1: Array.isArray(t.A1) ? t.A1 : [],
         A2: Array.isArray(t.A2) ? t.A2 : [],
         A3: Array.isArray(t.A3) ? t.A3 : [],
       },
+      subtitles: [...legacyCues, ...existing],
     };
   }
 
@@ -163,13 +192,22 @@ export function migrateEditorData(raw: unknown): Timeline {
       startTime,
       duration,
       sourceStart: Math.max(0, Number(c.trimStart) || 0),
-      subtitle: c.subtitle ? String(c.subtitle) : undefined,
     };
     const trans = c.transition as string | undefined;
     if (trans && trans !== "none") {
       vClip.transitionOut = { type: trans as Transition["type"], duration: 0.3 };
     }
     tl.tracks.V.push(vClip);
+
+    // 旧的片段级字幕迁移到独立字幕轨
+    if (typeof c.subtitle === "string" && c.subtitle.trim()) {
+      tl.subtitles.push({
+        id: randomUUID(),
+        text: c.subtitle.trim(),
+        startTime,
+        duration,
+      });
+    }
 
     if (c.voiceAssetId) {
       tl.tracks.A1.push({

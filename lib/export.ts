@@ -15,7 +15,7 @@ export type ExportClip = {
   assetId: string;
   duration: number; // image：显示时长；video：截取时长
   trimStart?: number; // video：源视频裁剪起点（秒）
-  subtitle?: string;
+  muted?: boolean; // true 表示去掉该段视频原声
   transition?: "none" | "fade" | "black" | "crossfade"; // 到下一镜的转场
   transitionDuration?: number; // crossfade 重叠时长（秒）
 };
@@ -39,6 +39,13 @@ export type ExportAudioClip = {
   sourceStart?: number; // 源音频裁剪起点（秒）
 };
 
+// 独立字幕轨的一条字幕（绝对时间定位）。
+export type ExportSubtitleCue = {
+  startTime: number; // 秒
+  duration: number; // 秒
+  text: string;
+};
+
 export type ExportPayload = {
   title?: string;
   width?: number;
@@ -47,6 +54,7 @@ export type ExportPayload = {
   voice?: ExportAudioClip[]; // 对白轨 A1
   sfx?: ExportAudioClip[]; // 音效轨 A2
   bgm?: ExportBgm[];
+  subtitles?: ExportSubtitleCue[]; // 独立字幕轨
   burnSubtitle?: boolean; // 是否烧录字幕（默认 true；false = 去掉字幕，字幕数据仍打包进 zip）
 };
 
@@ -79,31 +87,15 @@ function crossfadeDurations(clips: ExportClip[]): number[] {
   return overlaps;
 }
 
-export function buildSrt(clips: ExportClip[], overlaps?: number[]): string {
-  let t = 0;
-  let seq = 0;
-  const parts: string[] = [];
-  clips.forEach((c, i) => {
-    const dur = Math.max(1, c.duration);
-    const lines = (c.subtitle ?? "")
-      .split("\n")
-      .map((s) => s.trim())
-      .filter(Boolean);
-    if (lines.length) {
-      const totalChars = lines.reduce((s, l) => s + Math.max(1, l.length), 0);
-      let lt = t;
-      for (const line of lines) {
-        const lineDur = (Math.max(1, line.length) / totalChars) * dur;
-        seq += 1;
-        parts.push(
-          `${seq}\n${fmtSrtTime(lt)} --> ${fmtSrtTime(lt + lineDur)}\n${line}\n`,
-        );
-        lt += lineDur;
-      }
-    }
-    t += dur - (overlaps?.[i] ?? 0);
-  });
-  return parts.join("\n");
+export function buildSrt(cues: ExportSubtitleCue[]): string {
+  return cues
+    .filter((c) => (c.text ?? "").trim().length > 0 && c.duration > 0)
+    .sort((a, b) => a.startTime - b.startTime)
+    .map(
+      (c, i) =>
+        `${i + 1}\n${fmtSrtTime(c.startTime)} --> ${fmtSrtTime(c.startTime + c.duration)}\n${c.text.trim()}\n`,
+    )
+    .join("\n");
 }
 
 function pickFont(): string | null {
@@ -118,6 +110,17 @@ function pickFont(): string | null {
 // ffmpeg filter 参数中的路径转义：反斜杠转正斜杠、冒号转义，供 subtitles/drawtext 使用
 function escapeFilterPath(p: string): string {
   return p.replace(/\\/g, "/").replace(/:/g, "\\:");
+}
+
+// 探测文件是否含音频流：`ffmpeg -i` 无输出会打印流信息到 stderr 并报错，据此判断。
+async function hasAudioStream(filePath: string): Promise<boolean> {
+  try {
+    await runFfmpeg(["-hide_banner", "-i", filePath]);
+    return false;
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    return /Audio:\s/.test(msg);
+  }
 }
 
 type AudioIn = {
@@ -140,6 +143,7 @@ function buildFilterGraph(
   burnSubtitle: boolean,
   width: number,
   height: number,
+  clipHasAudio: boolean[], // 每个 clip 的源文件是否含音频流（与 clips 对齐）
 ): { filters: string[]; hasAudio: boolean } {
   const overlaps = crossfadeDurations(clips);
   const total =
@@ -261,6 +265,22 @@ function buildFilterGraph(
     });
   }
 
+  // 视频片段原声：作为普通音频轨参与混音（muted 或源无音轨则跳过）
+  let uncompressedStart = 0;
+  clips.forEach((c, i) => {
+    const dur = durOf(c);
+    if (c.kind === "video" && !c.muted && clipHasAudio[i]) {
+      audios.push({
+        inputIdx: clipVideoIdx[i],
+        startMs: Math.round(adjustStart(uncompressedStart) * 1000),
+        volume: 1,
+        durationSec: dur,
+        sourceStartSec: c.trimStart ?? 0,
+      });
+    }
+    uncompressedStart += dur;
+  });
+
   const aLabels: string[] = [];
   audios.forEach((a, k) => {
     const chain: string[] = [];
@@ -320,6 +340,7 @@ export async function processExportJob(jobId: string): Promise<void> {
     // 组装 ffmpeg 输入：先视频（每镜），再对白/音效（A1/A2），最后 BGM（A3）
     const args: string[] = [];
     const clipVideoIdx: number[] = [];
+    const clipHasAudio: boolean[] = [];
     let inputIdx = 0;
 
     for (const c of clips) {
@@ -329,8 +350,11 @@ export async function processExportJob(jobId: string): Promise<void> {
       if (!asset) throw new Error(`素材不存在: ${c.assetId}`);
       if (c.kind === "image") {
         args.push("-loop", "1", "-t", String(Math.max(1, c.duration)), "-i", absPath(asset.path));
+        clipHasAudio.push(false);
       } else {
         args.push("-i", absPath(asset.path));
+        // 仅当保留原声时才探测源是否有音频流，避免对无音轨视频引用 [idx:a] 导致 ffmpeg 报错
+        clipHasAudio.push(!c.muted && (await hasAudioStream(absPath(asset.path))));
       }
       clipVideoIdx.push(inputIdx++);
     }
@@ -358,8 +382,7 @@ export async function processExportJob(jobId: string): Promise<void> {
     }
 
     dir = await mkdtemp(path.join(tmpdir(), "anime-export-"));
-    const overlaps = crossfadeDurations(clips);
-    const srt = buildSrt(clips, overlaps);
+    const srt = buildSrt(payload.subtitles ?? []);
     // 无字幕时 buildSrt 返回空串；空 .srt 会让 ffmpeg subtitles 滤镜报「Unable to open」，
     // 因此只有存在字幕内容时才写文件并烧录（否则直接跳过字幕滤镜）。
     const hasSubtitle = srt.trim().length > 0;
@@ -378,6 +401,7 @@ export async function processExportJob(jobId: string): Promise<void> {
       hasSubtitle && payload.burnSubtitle !== false,
       width,
       height,
+      clipHasAudio,
     );
 
     outRel = newStoragePath(job.userId, "mp4");

@@ -8,9 +8,15 @@ const clipSchema = z.object({
   assetId: z.string().min(1),
   duration: z.number().min(1).max(60),
   trimStart: z.number().min(0).max(60).optional(),
-  subtitle: z.string().optional(),
+  muted: z.boolean().optional(),
   transition: z.enum(["none", "fade", "black", "crossfade"]).optional(),
   transitionDuration: z.number().min(0.1).max(60).optional(),
+});
+
+const subtitleCueSchema = z.object({
+  startTime: z.number().min(0),
+  duration: z.number().min(0.1).max(600),
+  text: z.string(),
 });
 
 const bgmSchema = z.object({
@@ -39,6 +45,7 @@ const schema = z.object({
   voice: z.array(audioClipSchema).optional(),
   sfx: z.array(audioClipSchema).optional(),
   bgm: z.array(bgmSchema).optional(),
+  subtitles: z.array(subtitleCueSchema).optional(),
   burnSubtitle: z.boolean().optional(),
 });
 

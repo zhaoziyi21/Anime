@@ -13,5 +13,7 @@ export async function deepseekText(
     apiKey: key,
     model: modelId,
     payload: p,
+    // 新版模型默认开启思考模式；项目固定关闭，避免思维链带来的额外耗时与 token 用量
+    extraBody: { thinking: { type: "disabled" } },
   });
 }

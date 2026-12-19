@@ -100,6 +100,31 @@ button.bg-brand:active {
   background-clip: content-box;
 }
 
+.anime-port {
+  z-index: 20;
+  box-shadow: 0 0 0 2px rgba(10, 9, 8, 0.4);
+  transition: box-shadow 150ms ease, filter 150ms ease;
+}
+.anime-port::after {
+  content: "";
+  position: absolute;
+  inset: -8px;
+  border-radius: 9999px;
+}
+.anime-port:hover {
+  filter: brightness(1.15);
+  box-shadow: 0 0 0 5px rgba(246, 239, 231, 0.18), 0 0 0 2px rgba(10, 9, 8, 0.4);
+}
+.anime-port.connectingfrom,
+.anime-port.connectingto {
+  filter: brightness(1.2);
+  box-shadow: 0 0 0 6px rgba(246, 239, 231, 0.22), 0 0 0 2px rgba(10, 9, 8, 0.4);
+}
+.anime-port.valid {
+  filter: brightness(1.16);
+  box-shadow: 0 0 0 6px rgba(111, 162, 135, 0.38), 0 0 0 2px rgba(10, 9, 8, 0.4);
+}
+
 /* React Flow 控件暗色化 */
 .react-flow .react-flow__controls {
   border: 2px solid var(--line);

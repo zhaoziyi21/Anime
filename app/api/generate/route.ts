@@ -56,6 +56,12 @@ export async function POST(req: Request) {
     return jsonError("模型能力与节点类型不匹配", 400);
   }
 
+  // 多模态文本：图片输入仅允许发送给支持「看图」的文本模型
+  const textImageIds = (payload.imageIds as string[] | undefined) ?? [];
+  if (type === "TEXT" && textImageIds.length && !model.supportsVision) {
+    return jsonError("当前文本模型不支持图片输入，请更换支持视觉的模型或移除图片连线", 400);
+  }
+
   // 一致性：解析绑定的卡 → 文字兜底 + 参考图 + 首帧锁脸
   const resolved = await resolveBindings(user.id, bindings as CardBindings | undefined);
   if (resolved.textPrefix) {
@@ -65,11 +71,16 @@ export async function POST(req: Request) {
     const existing = (payload.refImageUrls as string[] | undefined) ?? [];
     payload.refImageUrls = [...existing, ...resolved.refImageUrls];
   }
-  if (type === "VIDEO" && resolved.firstFrameUrl && !payload.firstFrameUrl) {
-    payload.firstFrameUrl = resolved.firstFrameUrl;
+  if (type === "VIDEO") {
+    if (resolved.firstFrameUrl && !payload.firstFrameUrl) payload.firstFrameUrl = resolved.firstFrameUrl;
+    if (resolved.firstFrameId && !payload.firstFrameId) payload.firstFrameId = resolved.firstFrameId;
+    if (resolved.refImageIds.length) {
+      const existing = (payload.refImageIds as string[] | undefined) ?? [];
+      payload.refImageIds = [...existing, ...resolved.refImageIds];
+    }
   }
 
-  // @ 引用（按 ID 解析）：被引用内容注入 prompt + 参考图
+  // @ 引用（按 ID 解析）：被引用内容注入 prompt + 参考图/视频/音频
   const refs = await resolveReferences(user.id, references as Reference[] | undefined);
   if (refs.textPrefix) {
     payload.prompt = `${String(payload.prompt ?? "")}\n\n参考素材：\n${refs.textPrefix}`;
@@ -77,6 +88,32 @@ export async function POST(req: Request) {
   if (refs.refImageUrls.length) {
     const existing = (payload.refImageUrls as string[] | undefined) ?? [];
     payload.refImageUrls = [...existing, ...refs.refImageUrls];
+  }
+  if (type === "VIDEO") {
+    if (refs.refImageIds.length) {
+      const existing = (payload.refImageIds as string[] | undefined) ?? [];
+      payload.refImageIds = [...existing, ...refs.refImageIds];
+    }
+    if (refs.refVideoIds.length) {
+      const existing = (payload.refVideoIds as string[] | undefined) ?? [];
+      payload.refVideoIds = [...existing, ...refs.refVideoIds];
+    }
+    if (refs.refAudioIds.length) {
+      const existing = (payload.refAudioIds as string[] | undefined) ?? [];
+      payload.refAudioIds = [...existing, ...refs.refAudioIds];
+    }
+  }
+
+  // 模型能力校验：参考视频/音频仅支持 Seedance 2.0 系列
+  if (type === "VIDEO") {
+    const videoIds = (payload.refVideoIds as string[] | undefined) ?? [];
+    const audioIds = (payload.refAudioIds as string[] | undefined) ?? [];
+    if (videoIds.length && !model.supportsReferenceVideo) {
+      return jsonError("当前模型不支持参考视频，请更换模型或移除参考视频", 400);
+    }
+    if (audioIds.length && !model.supportsReferenceAudio) {
+      return jsonError("当前模型不支持参考音频，请更换模型或移除参考音频", 400);
+    }
   }
 
   let costCents: number;

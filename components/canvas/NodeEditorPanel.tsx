@@ -1,6 +1,7 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { X, Wand2, Trash2, Maximize2 } from "lucide-react";
 import type { CanvasRFNode, CanvasRFEdge, NodeResult } from "@/lib/canvasTypes";
 import { NODE_TYPE_LABELS, type NodeType } from "@/lib/nodeTypes";
@@ -20,13 +21,14 @@ import {
   upstreamOrder,
   nodeHasResult,
   collectDirectUpstream,
+  resolveVideoReferences,
+  buildVideoPayload,
   type UpstreamProduct,
+  type RefItem,
 } from "@/lib/nodeGenerate";
 import { hiddenPromptFor, TEXT_MODES, type TextMode } from "@/lib/nodeDefaults";
 import { defaultTargetPort } from "@/lib/nodePorts";
 import { randomUUID } from "@/lib/uuid";
-
-type RefItem = { id: string; name: string; kind: string; type: "asset" | "card" | "node" };
 
 type Model = {
   id: string;
@@ -36,6 +38,9 @@ type Model = {
   strong: string;
   maxVideoSeconds?: number;
   videoResolutions?: string[];
+  supportsReferenceVideo?: boolean;
+  supportsReferenceAudio?: boolean;
+  supportsVision?: boolean;
   mock?: boolean;
   pricing: Record<string, Record<string, number> | undefined>;
 };
@@ -124,6 +129,10 @@ export function NodeEditorPanel({
   const mentionAtRef = useRef(-1); // @ 的起始下标，用于在提示词任意位置插入
   const mentionCursorRef = useRef(-1); // 触发 @ 时的光标位置，用于保留 @ 之后的尾部文本
   const mentionDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mentionAnchorRef = useRef<HTMLDivElement | null>(null); // 触发 @ 的主输入框容器，用于定位下拉框
+  const zoomAnchorRef = useRef<HTMLDivElement | null>(null); // 放大输入框容器（同样可触发 @）
+  const mentionListRef = useRef<HTMLDivElement | null>(null); // 下拉框本体（Portal）
+  const [mentionPos, setMentionPos] = useState<{ left: number; top: number; width: number } | null>(null);
 
   // 高级选项
   const [imgRatio, setImgRatio] = useState("1:1");
@@ -144,10 +153,8 @@ export function NodeEditorPanel({
   const [bindScene, setBindScene] = useState<string[]>([]);
   const [bindItem, setBindItem] = useState<string[]>([]);
   const [bindStyle, setBindStyle] = useState("");
-  // 视频首帧/尾帧（图生视频）
-  const [imageAssets, setImageAssets] = useState<{ id: string; name: string }[]>([]);
-  const [firstFrameId, setFirstFrameId] = useState("");
-  const [lastFrameId, setLastFrameId] = useState("");
+  // 首尾帧/参考模式冲突弹窗
+  const [conflictDialog, setConflictDialog] = useState<{ onFirst: () => void; onReference: () => void } | null>(null);
 
   useEffect(() => {
     setLabel((node.data.label as string) ?? "");
@@ -165,8 +172,6 @@ export function NodeEditorPanel({
     setAudioLang((node.data.audioLang as string) ?? "中文");
     setAudioRate((node.data.audioRate as number) ?? 16000);
     setAudioFormat((node.data.audioFormat as "wav" | "mp3" | "ogg_opus") ?? "mp3");
-    setFirstFrameId((node.data.firstFrameId as string) ?? "");
-    setLastFrameId((node.data.lastFrameId as string) ?? "");
     setResults((node.data.results as NodeResult[]) ?? []);
     setModifyBaseId((node.data.modifyBaseId as string) ?? "");
     const b = node.data.bindings as Record<string, unknown> | undefined;
@@ -207,8 +212,6 @@ export function NodeEditorPanel({
       audioLang,
       audioRate,
       audioFormat,
-      firstFrameId,
-      lastFrameId,
       modifyBaseId,
       bindings: {
         roleCardIds: bindRole,
@@ -218,7 +221,7 @@ export function NodeEditorPanel({
       },
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [modelId, imgRatio, imgQuality, imgCount, videoRatio, videoRes, videoDur, videoCamera, audioMode, audioLang, audioRate, audioFormat, firstFrameId, lastFrameId, modifyBaseId, bindRole, bindScene, bindItem, bindStyle]);
+  }, [modelId, imgRatio, imgQuality, imgCount, videoRatio, videoRes, videoDur, videoCamera, audioMode, audioLang, audioRate, audioFormat, modifyBaseId, bindRole, bindScene, bindItem, bindStyle]);
 
   useEffect(() => {
     fetch("/api/models")
@@ -250,13 +253,37 @@ export function NodeEditorPanel({
     }
   }, [capability]);
 
+  // 下拉框用 Portal 渲染到 body，脱离面板 overflow 裁剪；这里跟随输入框位置
+  useLayoutEffect(() => {
+    if (!showMention) return;
+    const el = (zoomPrompt ? zoomAnchorRef : mentionAnchorRef).current;
+    if (!el) return;
+    const update = () => {
+      const r = el.getBoundingClientRect();
+      setMentionPos({ left: r.left, top: r.bottom, width: r.width });
+    };
+    update();
+    window.addEventListener("resize", update);
+    window.addEventListener("scroll", update, true); // 捕获面板内部滚动
+    return () => {
+      window.removeEventListener("resize", update);
+      window.removeEventListener("scroll", update, true);
+    };
+  }, [showMention, zoomPrompt]);
+
+  // 点击输入框或下拉框以外区域时关闭下拉框（Portal 脱离面板后需要自行处理）
   useEffect(() => {
-    if (capability === "video") {
-      fetch("/api/assets?kind=IMAGE")
-        .then((r) => r.json())
-        .then((d) => setImageAssets(d.assets ?? []));
-    }
-  }, [capability]);
+    if (!showMention) return;
+    const onDown = (e: MouseEvent) => {
+      const t = e.target as Node;
+      const anchor = (zoomPrompt ? zoomAnchorRef : mentionAnchorRef).current;
+      if (anchor?.contains(t)) return;
+      if (mentionListRef.current?.contains(t)) return;
+      setShowMention(false);
+    };
+    document.addEventListener("mousedown", onDown);
+    return () => document.removeEventListener("mousedown", onDown);
+  }, [showMention, zoomPrompt]);
 
   const availableModels = models.filter((m) => m.capability === capability);
   const visionModels = models.filter((m) => m.capability === "vision");
@@ -321,7 +348,7 @@ export function NodeEditorPanel({
     }, 1000);
   }
 
-  async function generate() {
+  async function generate(modeOverride?: "first" | "reference") {
     if (!modelId) {
       setGenError("请先选择模型");
       return;
@@ -335,26 +362,38 @@ export function NodeEditorPanel({
 
     // 自动拓扑：按拓扑序先生成未生成的上游节点，失败则整链中断
     let incoming: UpstreamProduct[] = [];
+    let currentNodes = nodes;
     try {
       const ups = upstreamOrder(node.id, nodes, edges);
       for (const up of ups) {
         if (!["TEXT", "IMAGE", "VIDEO", "AUDIO"].includes(up.data.type)) continue;
         let product = resolveNodeProduct(up);
         if (!nodeHasResult(up)) {
-          // 生成中间节点前，先注入它自己的直接上游产物（文本/参考图/首帧/音色）
-          const ctx = collectDirectUpstream(up.id, nodes, edges);
-          const r = await runNodeGeneration(up, ctx);
+          const ctx = collectDirectUpstream(up.id, currentNodes, edges);
+          const r = await runNodeGeneration(up, ctx, currentNodes, edges);
           onUpdateNode(up.id, {
             ...(r.assetId ? { resultAssetId: r.assetId } : {}),
             ...(r.text ? { resultText: r.text } : {}),
             activeJobId: null,
           });
+          currentNodes = currentNodes.map((n) =>
+            n.id === up.id
+              ? {
+                  ...n,
+                  data: {
+                    ...n.data,
+                    ...(r.assetId ? { resultAssetId: r.assetId } : {}),
+                    ...(r.text ? { resultText: r.text } : {}),
+                  },
+                }
+              : n,
+          );
           product = { kind: product.kind, ...r };
         }
         const inEdge = edges.find((e) => e.target === node.id && e.source === up.id);
         // 仅把「直接上游」注入最终目标；传递层级的上游只用于生成中间节点，避免文本越层泄漏
         if (!inEdge) continue;
-        const port = inEdge.data?.targetPort ?? inEdge.targetHandle ?? "prompt";
+        const port = inEdge.data?.targetPort ?? inEdge.targetHandle ?? "input";
         incoming.push({ port, kind: product.kind, text: product.text, assetId: product.assetId });
       }
     } catch (e) {
@@ -364,19 +403,17 @@ export function NodeEditorPanel({
     }
 
     const upstreamText = incoming.filter((i) => i.kind === "text" && i.text).map((i) => i.text as string);
-    const upstreamRefImages = incoming
-      .filter((i) => i.port === "ref" && i.assetId)
-      .map((i) => `${window.location.origin}/api/files/${i.assetId!}`);
-    const allRefImages = modifyBaseId
-      ? [...upstreamRefImages, `${window.location.origin}/api/files/${modifyBaseId}`]
-      : upstreamRefImages;
-    if (modifyBaseId) setModifyBaseId("");
-    const upstreamFirstFrame = incoming.find((i) => i.port === "firstFrame" && i.assetId)?.assetId;
-    const upstreamLastFrame = incoming.find((i) => i.port === "lastFrame" && i.assetId)?.assetId;
-    const upstreamVoice = incoming.find((i) => i.port === "voice" && i.assetId)?.assetId;
+    const upstreamImages = incoming.filter((i) => i.kind === "image" && i.assetId).map((i) => i.assetId as string);
+    const upstreamAudios = incoming.filter((i) => i.kind === "audio" && i.assetId).map((i) => i.assetId as string);
+
+    // 多模态文本：把连线图片真正发给模型；所选文本模型须支持「看图」
+    if (capability === "text" && upstreamImages.length && selectedModel && !selectedModel.supportsVision) {
+      setGenError("当前文本模型不支持图片输入，请更换支持视觉的模型或移除图片连线");
+      setProgress(null);
+      return;
+    }
 
     // 选项唯一权威：清洗提示词中与选项冲突的格式关键词，并注入格式参数
-    // 隐藏默认提示词（系统指令）作为前缀/指令拼入（需求 3）。
     const hidden = hiddenPromptFor(type, textMode);
     // 剥离未解析的 @ 引用文本：节点引用走连线传递；视频/音频引用无法注入内容
     let genPrompt = prompt;
@@ -388,12 +425,7 @@ export function NodeEditorPanel({
     const corrs: string[] = [];
     let finalPrompt = genPrompt;
     let audioText = genPrompt; // 音频：待朗读 / 生成正文（不含默认词）
-    if (capability === "video") {
-      const o = { ratio: videoRatio, seconds: videoDur, resolution: videoRes, camera: videoCamera || undefined };
-      const r = cleanFormatConflicts(genPrompt, type, o);
-      finalPrompt = hidden + r.prompt + (upstreamText.length ? `\n${upstreamText.join("\n")}` : "") + renderFormatSuffix(type, o);
-      corrs.push(...r.corrections);
-    } else if (capability === "image") {
+    if (capability === "image") {
       const o = { ratio: imgRatio, imageQuality: imgQuality };
       const r = cleanFormatConflicts(genPrompt, type, o);
       finalPrompt = hidden + imageQualityPrefix(imgQuality) + r.prompt + (upstreamText.length ? `\n${upstreamText.join("\n")}` : "") + renderFormatSuffix(type, o);
@@ -416,6 +448,50 @@ export function NodeEditorPanel({
         : undefined;
     const references = refs.filter((r) => r.type !== "node").map((r) => ({ id: r.id, kind: r.type }));
 
+    // 视频：解析首尾帧 / 参考素材；冲突时弹窗二选一
+    if (capability === "video") {
+      const vr = resolveVideoReferences(node, currentNodes, edges);
+      if (vr.conflict && !modeOverride) {
+        setConflictDialog({
+          onFirst: () => {
+            setConflictDialog(null);
+            void generate("first");
+          },
+          onReference: () => {
+            setConflictDialog(null);
+            void generate("reference");
+          },
+        });
+        setProgress(null);
+        return;
+      }
+      const built = buildVideoPayload(node, currentNodes, edges, modeOverride);
+      const res = await fetch("/api/generate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          type,
+          modelId,
+          payload: built.payload,
+          ...(bindings ? { bindings } : {}),
+          ...(references.length ? { references } : {}),
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setGenError(data.error || "提交失败");
+        setProgress(null);
+        return;
+      }
+      const jid = data.job.id;
+      onChange({ modelId, activeJobId: jid });
+      startJobPolling(jid);
+      return;
+    }
+
+    const allRefImages = modifyBaseId ? [...upstreamImages, modifyBaseId] : upstreamImages;
+    if (modifyBaseId) setModifyBaseId("");
+
     // 图片生成数量 > 1：逐个生成并自动新建节点排版
     if (capability === "image" && imgCount > 1) {
       const d = IMG_DIMS[imgRatio] ?? IMG_DIMS["1:1"];
@@ -433,7 +509,9 @@ export function NodeEditorPanel({
                 count: 1,
                 width: d.width,
                 height: d.height,
-                ...(allRefImages.length ? { refImageUrls: allRefImages } : {}),
+                ...(allRefImages.length
+                  ? { refImageIds: allRefImages, refImageUrls: allRefImages.map((id) => `${window.location.origin}/api/files/${id}`) }
+                  : {}),
               },
               ...(bindings ? { bindings } : {}),
               ...(references.length ? { references } : {}),
@@ -469,7 +547,11 @@ export function NodeEditorPanel({
 
     let payload: Record<string, unknown>;
     if (capability === "text") {
-      payload = { prompt: finalPrompt, maxTokens: 1024 };
+      payload = {
+        prompt: finalPrompt,
+        maxTokens: 1024,
+        ...(upstreamImages.length ? { imageIds: upstreamImages } : {}),
+      };
     } else if (capability === "image") {
       const d = IMG_DIMS[imgRatio] ?? IMG_DIMS["1:1"];
       payload = {
@@ -477,29 +559,9 @@ export function NodeEditorPanel({
         count: imgCount,
         width: d.width,
         height: d.height,
-        ...(allRefImages.length ? { refImageUrls: allRefImages } : {}),
-      };
-    } else if (capability === "video") {
-      const d = VIDEO_DIMS[videoRatio] ?? VIDEO_DIMS["16:9"];
-      payload = {
-        prompt: finalPrompt,
-        seconds: videoDur,
-        ratio: videoRatio,
-        resolution: videoRes,
-        camera: videoCamera || undefined,
-        width: d.width,
-        height: d.height,
-        ...(upstreamRefImages.length ? { refImageUrls: upstreamRefImages } : {}),
-        ...(upstreamFirstFrame
-          ? { firstFrameUrl: `${window.location.origin}/api/files/${upstreamFirstFrame}` }
-          : firstFrameId
-            ? { firstFrameUrl: `${window.location.origin}/api/files/${firstFrameId}` }
-            : {}),
-        ...(upstreamLastFrame
-          ? { lastFrameUrl: `${window.location.origin}/api/files/${upstreamLastFrame}` }
-          : lastFrameId
-            ? { lastFrameUrl: `${window.location.origin}/api/files/${lastFrameId}` }
-            : {}),
+        ...(allRefImages.length
+          ? { refImageIds: allRefImages, refImageUrls: allRefImages.map((id) => `${window.location.origin}/api/files/${id}`) }
+          : {}),
       };
     } else {
       payload = {
@@ -509,7 +571,7 @@ export function NodeEditorPanel({
         language: audioLang,
         sampleRate: audioRate,
         format: audioFormat,
-        ...(upstreamVoice ? { voiceId: upstreamVoice } : {}),
+        ...(upstreamAudios[0] ? { voiceId: upstreamAudios[0] } : {}),
       };
     }
 
@@ -722,6 +784,10 @@ export function NodeEditorPanel({
 
   const cost = estimate();
 
+  // 文本节点：直连的图片上游数量（用于「看图」提示）
+  const textUpstreamImageCount =
+    capability === "text" ? collectDirectUpstream(node.id, nodes, edges).imageIds.length : 0;
+
   function openResultPreview(r: NodeResult) {
     if (r.text != null) setPreview({ kind: "text", text: r.text });
     else if (r.assetId) setPreview({ kind: capability ?? "image", assetId: r.assetId });
@@ -812,35 +878,52 @@ export function NodeEditorPanel({
       )}
 
       {!(capability === "text" && !textMode) && (
-      <div className="relative">
-        <textarea
-          value={prompt}
-          onChange={(e) => handlePromptChange(e.target.value, e.target.selectionStart ?? undefined)}
-          placeholder="输入提示词，输入 @ 引用素材或卡"
-          rows={3}
-          className="w-full resize-y rounded-lg border border-ink-200 bg-ink-50 px-3 py-2 text-sm outline-none focus:border-brand"
-        />
-        {showMention && (
-          <div className="absolute bottom-full left-0 mb-1 max-h-48 w-full overflow-y-auto rounded-lg border border-ink-200 bg-white p-1 shadow-soft">
-            {mentions.length === 0 ? (
-              <div className="px-3 py-2 text-xs text-ink-400">无匹配素材</div>
-            ) : (
-              mentions.map((m) => (
-                <button
-                  key={m.type + m.id}
-                  onClick={() => insertMention(m)}
-                  className="flex w-full items-center justify-between rounded px-3 py-1.5 text-left text-sm hover:bg-ink-50"
-                >
-                  <span className="truncate">{m.name}</span>
-                  <span className="ml-2 shrink-0 text-[10px] text-ink-400">
-                    {m.type === "asset" ? m.kind : "卡"}
-                  </span>
-                </button>
-              ))
-            )}
-          </div>
-        )}
-      </div>
+        <>
+        <div className="relative" ref={mentionAnchorRef}>
+          <MentionTextarea
+            value={prompt}
+            onChange={handlePromptChange}
+            refs={refs}
+            placeholder="输入提示词，输入 @ 引用素材或卡"
+            rows={3}
+            outerClassName="w-full"
+            textAreaClassName="resize-y"
+          />
+        </div>
+        {showMention && mentionPos && typeof document !== "undefined" &&
+          createPortal(
+            <div
+              ref={mentionListRef}
+              className="max-h-48 overflow-y-auto rounded-lg border border-ink-200 bg-white p-1 shadow-soft"
+              style={{
+                position: "fixed",
+                left: mentionPos.left,
+                top: mentionPos.top + 4,
+                width: mentionPos.width,
+                zIndex: 9999,
+              }}
+            >
+              {mentions.length === 0 ? (
+                <div className="px-3 py-2 text-xs text-ink-400">无匹配素材</div>
+              ) : (
+                mentions.map((m) => (
+                  <button
+                    key={m.type + m.id}
+                    onClick={() => insertMention(m)}
+                    className="flex w-full items-center justify-between rounded px-3 py-1.5 text-left text-sm hover:bg-ink-50"
+                  >
+                    <span className="truncate">{m.name}</span>
+                    <span className="ml-2 shrink-0 text-[10px] text-ink-400">
+                      {m.type === "asset" ? m.kind : "卡"}
+                    </span>
+                  </button>
+                ))
+              )}
+            </div>,
+            document.body,
+          )
+        }
+        </>
       )}
 
       {/* 结果历史（版本化） */}
@@ -1035,34 +1118,26 @@ export function NodeEditorPanel({
               ))}
             </select>
           </Field>
-          <Field label="首帧（图生视频）">
-            <select
-              value={firstFrameId}
-              onChange={(e) => setFirstFrameId(e.target.value)}
-              className="w-full rounded-lg border border-ink-200 bg-ink-50 px-2 py-2 text-sm outline-none"
-            >
-              <option value="">（不指定）</option>
-              {imageAssets.map((a) => (
-                <option key={a.id} value={a.id}>
-                  {a.name}
-                </option>
-              ))}
-            </select>
-          </Field>
-          <Field label="尾帧（可选）">
-            <select
-              value={lastFrameId}
-              onChange={(e) => setLastFrameId(e.target.value)}
-              className="w-full rounded-lg border border-ink-200 bg-ink-50 px-2 py-2 text-sm outline-none"
-            >
-              <option value="">（不指定）</option>
-              {imageAssets.map((a) => (
-                <option key={a.id} value={a.id}>
-                  {a.name}
-                </option>
-              ))}
-            </select>
-          </Field>
+          <div className="col-span-2 rounded-lg border border-ink-100 bg-ink-50 px-3 py-2 text-xs text-ink-500">
+            <span className="font-medium text-ink-600">当前模式：</span>
+            {({ text: "文生视频", first: "首帧（图生视频）", last: "首尾帧", reference: "全模态参考" } as const)[
+              resolveVideoReferences(node, nodes, edges).mode
+            ]}
+            <div className="mt-1 text-[10px] text-ink-400">
+              首尾帧请在提示词里写「首帧：@图片1」「尾帧：@图片2」；其余图片/视频/音频作为参考素材。
+            </div>
+            {(() => {
+              const vr = resolveVideoReferences(node, nodes, edges);
+              const unsupported: string[] = [];
+              if (vr.refVideoIds.length && selectedModel && !selectedModel.supportsReferenceVideo) unsupported.push("参考视频");
+              if (vr.refAudioIds.length && selectedModel && !selectedModel.supportsReferenceAudio) unsupported.push("参考音频");
+              return unsupported.length ? (
+                <div className="mt-1.5 rounded bg-red-50 px-2 py-1 text-[10px] text-red-600">
+                  当前模型不支持{unsupported.join("、")}，请更换模型或移除对应素材
+                </div>
+              ) : null;
+            })()}
+          </div>
         </div>
       )}
 
@@ -1194,13 +1269,24 @@ export function NodeEditorPanel({
             ))}
           </select>
           <button
-            onClick={generate}
+            onClick={() => generate()}
             disabled={progress !== null}
             className="flex items-center gap-1.5 rounded-lg bg-brand px-4 py-2 text-sm font-medium text-white transition hover:bg-brand-600 disabled:opacity-50"
           >
             <Wand2 className="h-4 w-4" />
             {progress !== null ? (jobStatus === "QUEUED" ? "排队中…" : `${progress}%`) : "生成"}
           </button>
+        </div>
+      )}
+
+      {capability === "text" && textUpstreamImageCount > 0 && selectedModel && !selectedModel.supportsVision && (
+        <div className="mt-2 rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-700">
+          已连接 {textUpstreamImageCount} 张图片，但当前模型不支持看图，请更换支持视觉的模型或移除图片连线。
+        </div>
+      )}
+      {capability === "text" && textUpstreamImageCount > 0 && selectedModel?.supportsVision && (
+        <div className="mt-2 rounded-lg bg-emerald-50 px-3 py-2 text-xs text-emerald-700">
+          生成时将把 {textUpstreamImageCount} 张图片随提示词一起发送给模型。
         </div>
       )}
 
@@ -1243,6 +1329,31 @@ export function NodeEditorPanel({
         </div>
       )}
 
+      {conflictDialog && (
+        <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/50 p-4">
+          <div className="w-full max-w-md rounded-2xl bg-white p-5 shadow-soft">
+            <div className="mb-2 text-sm font-medium text-ink-800">首尾帧与参考素材冲突</div>
+            <p className="mb-4 text-xs leading-relaxed text-ink-500">
+              Seedance 2.0 的首尾帧模式和全模态参考模式不能同时使用。请选择本次生成使用哪种模式：
+            </p>
+            <div className="flex flex-col gap-2">
+              <button
+                onClick={conflictDialog.onFirst}
+                className="rounded-lg bg-brand px-4 py-2 text-sm font-medium text-white transition hover:bg-brand-600"
+              >
+                使用首尾帧模式（忽略参考图/视频/音频）
+              </button>
+              <button
+                onClick={conflictDialog.onReference}
+                className="rounded-lg border border-ink-200 px-4 py-2 text-sm text-ink-700 transition hover:bg-ink-50"
+              >
+                使用全模态参考模式（忽略首尾帧指令）
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {zoomPrompt && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
@@ -1258,12 +1369,16 @@ export function NodeEditorPanel({
                 <X className="h-5 w-5" />
               </button>
             </div>
-            <textarea
-              value={prompt}
-              onChange={(e) => handlePromptChange(e.target.value, e.target.selectionStart ?? undefined)}
-              placeholder="输入提示词，输入 @ 引用素材或卡"
-              className="flex-1 resize-none rounded-lg border border-ink-200 bg-ink-50 px-3 py-2 text-sm outline-none focus:border-brand"
-            />
+            <div className="relative flex-1" ref={zoomAnchorRef}>
+              <MentionTextarea
+                value={prompt}
+                onChange={handlePromptChange}
+                refs={refs}
+                placeholder="输入提示词，输入 @ 引用素材或卡"
+                outerClassName="h-full"
+                textAreaClassName="h-full resize-none"
+              />
+            </div>
           </div>
         </div>
       )}
@@ -1312,6 +1427,84 @@ export function NodeEditorPanel({
           </div>
         </div>
       )}
+    </div>
+  );
+}
+
+function renderHighlight(value: string, refs: RefItem[]): React.ReactNode[] {
+  const names = [...new Set(refs.map((r) => r.name).filter(Boolean))].sort((a, b) => b.length - a.length);
+  const out: React.ReactNode[] = [];
+  let i = 0;
+  let key = 0;
+  while (i < value.length) {
+    let best = -1;
+    let bestName = "";
+    for (const name of names) {
+      const j = value.indexOf(`@${name}`, i);
+      if (j < 0) continue;
+      const next = value[j + 1 + name.length];
+      if (next && /[\w\u4e00-\u9fa5]/.test(next)) continue;
+      if (best < 0 || j < best) {
+        best = j;
+        bestName = name;
+      }
+    }
+    if (best < 0) {
+      out.push(<span key={key++}>{value.slice(i)}</span>);
+      break;
+    }
+    if (best > i) out.push(<span key={key++}>{value.slice(i, best)}</span>);
+    out.push(
+      <span key={key++} className="text-sky-500">
+        {`@${bestName}`}
+      </span>,
+    );
+    i = best + 1 + bestName.length;
+  }
+  return out;
+}
+
+// 透明 textarea + 高亮层：@ 引用变色，底层仍保存纯文本。
+function MentionTextarea({
+  value,
+  onChange,
+  refs,
+  placeholder,
+  rows,
+  outerClassName,
+  textAreaClassName,
+}: {
+  value: string;
+  onChange: (v: string, cursor?: number) => void;
+  refs: RefItem[];
+  placeholder?: string;
+  rows?: number;
+  outerClassName?: string;
+  textAreaClassName?: string;
+}) {
+  const [scroll, setScroll] = useState({ top: 0, left: 0 });
+  const highlighted = useMemo(() => renderHighlight(value, refs), [value, refs]);
+
+  return (
+    <div className={`relative ${outerClassName ?? ""}`}>
+      <div aria-hidden className="pointer-events-none absolute inset-0 overflow-hidden rounded-lg">
+        <div
+          className="whitespace-pre-wrap break-words rounded-lg border border-transparent bg-ink-50 px-3 py-2 text-sm"
+          style={{ transform: `translate(${-scroll.left}px, ${-scroll.top}px)` }}
+        >
+          {highlighted}
+        </div>
+      </div>
+      <textarea
+        value={value}
+        onChange={(e) => onChange(e.target.value, e.target.selectionStart ?? undefined)}
+        onScroll={(e) => setScroll({ top: e.currentTarget.scrollTop, left: e.currentTarget.scrollLeft })}
+        placeholder={placeholder}
+        rows={rows}
+        className={`relative w-full whitespace-pre-wrap break-words rounded-lg border border-ink-200 bg-transparent px-3 py-2 text-sm text-transparent caret-white outline-none focus:border-brand ${
+          textAreaClassName ?? ""
+        }`}
+      />
     </div>
   );
 }

@@ -251,7 +251,7 @@
 
 |模型（API ID）|厂商|擅长|
 |-|-|-|
-|deepseek-chat / deepseek-reasoner|深度求索|通用对话 / 深度推理|
+|deepseek-flash / deepseek-v4-pro|深度求索|通用对话 + 看图（V4.1 Flash）/ 旗舰推理（V4 Pro）|
 |qwen3-max / qwen3-plus / qwen3-flash|阿里云百炼|通用对话（旗舰/均衡/极速）|
 |glm-5 / glm-4.6|智谱|通用对话 / 推理|
 |kimi-k2-turbo / kimi-k2-thinking-turbo|Moonshot|长文本 / 推理|
@@ -318,6 +318,7 @@
 * 官方上传的各种模板（含**官方音效**），用户在画布可引用。
 * 引用到画布 = 生成一个节点；下载 = 下载到本地（自选路径）。
 * 官方模板由开发者维护（用户仅可引用/下载，不可上传），存放目录见「开发者配置」（`public/templates/`，音效放 `public/templates/sfx/` 子目录）。
+* 图片素材按分类存放，画布「素材库」面板支持按分类筛选：`public/templates/images/character/` 人物三视图、`placeholder/` 占位图、`background/` 背景图、`style/` 风格图（未归入分类目录的图片显示为「其他」）。
 
 \---
 
@@ -604,7 +605,7 @@ lighting(光影氛围), lines(对白旁白数组), sfx(音效), cameraMove(运�
 
 ## 附录：模型信息来源（核对依据）
 
-* DeepSeek：[官方定价](https://api-docs.deepseek.com/)（`deepseek-chat` / `deepseek-reasoner`）
+* DeepSeek：[官方定价](https://api-docs.deepseek.com/)（`deepseek-flash` / `deepseek-v4-pro`）
 * 阿里云百炼（Qwen / Qwen-Image / Wan / CosyVoice / Vidu）：[模型列表](https://help.aliyun.com/zh/model-studio/)
 * 智谱（GLM / CogView）：[定价](https://bigmodel.cn/pricing)
 * Moonshot Kimi：[Kimi K2](https://platform.moonshot.cn/)

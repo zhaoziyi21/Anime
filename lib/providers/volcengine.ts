@@ -1,3 +1,4 @@
+import { readFile } from "node:fs/promises";
 import type {
   TextPayload,
   ImagePayload,
@@ -8,6 +9,8 @@ import type {
 } from "./types";
 import { httpJson, pollUntil, downloadBuffer, extFromMime } from "./http";
 import { openaiText } from "./openai";
+import { db } from "@/lib/db";
+import { absPath } from "@/lib/storage";
 
 // 火山引擎（豆包 / Seedream / Seedance / 豆包语音），走 Ark 接口。
 // 需要 VOLCENGINE_API_KEY。Ark 的 model 可为「模型名」或「推理接入点 ID(ep-xxx)」，
@@ -82,31 +85,105 @@ export async function volcengineImage(
   };
 }
 
-// 视频：Seedance 文生/图生（异步任务）
+// 视频：Seedance 文生/图生/全模态参考（异步任务）
+type SeedanceContent = {
+  type: "text" | "image_url" | "video_url" | "audio_url";
+  text?: string;
+  role?: string;
+  image_url?: { url: string };
+  video_url?: { url: string };
+  audio_url?: { url: string };
+};
+
+async function assetBuffer(assetId: string): Promise<{ buf: Buffer; mime: string; name: string }> {
+  const a = await db.asset.findUnique({ where: { id: assetId } });
+  if (!a) throw new Error(`素材不存在：${assetId}`);
+  const buf = await readFile(absPath(a.path));
+  return { buf, mime: a.mimeType || "application/octet-stream", name: a.name };
+}
+
+// 本地图片/音频 → base64 data URL
+async function assetDataUrl(assetId: string): Promise<string> {
+  const { buf, mime } = await assetBuffer(assetId);
+  return `data:${mime};base64,${buf.toString("base64")}`;
+}
+
+// 本地视频 → Ark Files API 上传，返回临时下载链接
+async function uploadArkFile(assetId: string): Promise<string> {
+  const { buf, mime, name } = await assetBuffer(assetId);
+  const form = new FormData();
+  form.append("purpose", "agent");
+  form.append("file", new Blob([new Uint8Array(buf)], { type: mime }), name);
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 120_000);
+  let res: Response;
+  try {
+    res = await fetch(`${BASE}/files`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${key()}` },
+      body: form,
+      signal: ctrl.signal,
+    });
+  } finally {
+    clearTimeout(timer);
+  }
+  const text = await res.text();
+  if (!res.ok) throw new Error(`参考视频上传失败 HTTP ${res.status}: ${text.slice(0, 400)}`);
+  const uploaded = text ? (JSON.parse(text) as { id?: string; download_url?: string }) : {};
+  if (uploaded.download_url) return uploaded.download_url;
+  const id = uploaded.id;
+  if (!id) throw new Error("参考视频上传未返回文件 ID");
+
+  // 上传响应可能不含 download_url，需再查询文件详情获取临时下载链接
+  const detail = await httpJson<{ download_url?: string }>(`${BASE}/files/${id}`, {
+    headers: authHeaders(),
+  });
+  if (!detail.download_url) throw new Error("参考视频上传未返回下载链接");
+  return detail.download_url;
+}
+
+// 图片输入：优先 ID（本地 → base64）；URL 支持 data: 与 /api/files/<id>；其它视为公网 URL
+async function imageInput(id: string | undefined, url: string | undefined): Promise<string | null> {
+  if (id) return assetDataUrl(id);
+  if (!url) return null;
+  if (url.startsWith("data:")) return url;
+  const m = url.match(/\/api\/files\/([A-Za-z0-9_-]+)/);
+  if (m) return assetDataUrl(m[1]);
+  return url;
+}
+
 export async function volcengineVideo(
   modelId: string,
   p: VideoPayload,
 ): Promise<BinaryResult> {
-  const content: {
-    type: string;
-    text?: string;
-    role?: string;
-    image_url?: { url: string };
-  }[] = [];
-  // 首帧 / 尾帧：图生视频（首尾帧需显式 role）
-  if (p.firstFrameUrl) {
-    content.push({
-      type: "image_url",
-      role: "first_frame",
-      image_url: { url: p.firstFrameUrl },
-    });
+  const firstId = p.firstFrameId;
+  const lastId = p.lastFrameId;
+  const refImages = p.refImageIds ?? [];
+  const refVideos = p.refVideoIds ?? [];
+  const refAudios = p.refAudioIds ?? [];
+  const hasFirstLast = !!(firstId || lastId || p.firstFrameUrl || p.lastFrameUrl);
+  const hasRef = refImages.length > 0 || refVideos.length > 0 || refAudios.length > 0;
+
+  if ((lastId || p.lastFrameUrl) && !(firstId || p.firstFrameUrl)) {
+    throw new Error("尾帧必须与首帧同时指定");
   }
-  if (p.lastFrameUrl) {
-    content.push({
-      type: "image_url",
-      role: "last_frame",
-      image_url: { url: p.lastFrameUrl },
-    });
+  if (hasFirstLast && hasRef) {
+    throw new Error("Seedance 2.0 首尾帧与参考素材互斥，请二选一");
+  }
+
+  const content: SeedanceContent[] = [];
+  const firstFrame = await imageInput(firstId, p.firstFrameUrl);
+  if (firstFrame) content.push({ type: "image_url", role: "first_frame", image_url: { url: firstFrame } });
+  const lastFrame = await imageInput(lastId, p.lastFrameUrl);
+  if (lastFrame) content.push({ type: "image_url", role: "last_frame", image_url: { url: lastFrame } });
+  for (const id of refImages) {
+    content.push({ type: "image_url", role: "reference_image", image_url: { url: await assetDataUrl(id) } });
+  }
+  for (const id of refVideos) {
+    content.push({ type: "video_url", role: "reference_video", video_url: { url: await uploadArkFile(id) } });
+  }
+  for (const id of refAudios) {
+    content.push({ type: "audio_url", role: "reference_audio", audio_url: { url: await assetDataUrl(id) } });
   }
   content.push({ type: "text", text: p.prompt });
 

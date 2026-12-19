@@ -1,5 +1,6 @@
 import { getModel } from "@/lib/models.config";
-import type { JobType, Payload, GenerationResult } from "./types";
+import type { JobType, Payload, GenerationResult, TextPayload } from "./types";
+import { assetDataUrl } from "./assets";
 import { mockText, mockImage, mockVideo, mockAudio, mockVision } from "./mock";
 import { deepseekText } from "./deepseek";
 import { qwenText, qwenImage, qwenVideo, qwenAudio } from "./qwen";
@@ -29,6 +30,15 @@ export async function runProvider(
   payload: Payload,
 ): Promise<GenerationResult> {
   const model = getModel(modelId);
+
+  // 多模态文本：把客户端提交的图片资产 ID 解析为 base64 data URL，供 provider 直接发送给模型
+  if (type === "TEXT") {
+    const tp = payload as TextPayload;
+    if (tp.imageIds?.length) {
+      tp.imageUrls = await Promise.all(tp.imageIds.map((id) => assetDataUrl(id)));
+    }
+  }
+
   if (model?.mock) return runMock(type, payload);
   if (model?.gateway) return runGateway(modelId, type, payload);
 

@@ -7,7 +7,17 @@ export async function openaiText(opts: {
   apiKey: string;
   model: string;
   payload: TextPayload;
+  // 厂商扩展字段（如 DeepSeek 的 thinking 开关），原样合并进请求体
+  extraBody?: Record<string, unknown>;
 }): Promise<TextResult> {
+  const imageUrls = opts.payload.imageUrls ?? [];
+  const content = imageUrls.length
+    ? [
+        { type: "text", text: opts.payload.prompt },
+        ...imageUrls.map((url) => ({ type: "image_url", image_url: { url } })),
+      ]
+    : opts.payload.prompt;
+
   const data = await httpJson<{
     choices?: { message?: { content?: string } }[];
     usage?: { prompt_tokens?: number; completion_tokens?: number };
@@ -19,10 +29,11 @@ export async function openaiText(opts: {
     },
     body: JSON.stringify({
       model: opts.model,
-      messages: [{ role: "user", content: opts.payload.prompt }],
+      messages: [{ role: "user", content }],
       max_tokens: opts.payload.maxTokens ?? 1024,
       stream: false,
       ...(opts.payload.jsonMode ? { response_format: { type: "json_object" } } : {}),
+      ...(opts.extraBody ?? {}),
     }),
   });
 

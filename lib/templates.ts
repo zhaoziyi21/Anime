@@ -1,6 +1,7 @@
 import { readdir } from "node:fs/promises";
 import path from "node:path";
 import type { AssetKind } from "@prisma/client";
+import { imageCategoryOf, type ImageTemplateCategory } from "./templateCategories";
 
 export type TemplateKind = "image" | "video" | "audio";
 
@@ -9,6 +10,8 @@ export type TemplateEntry = {
   path: string; // 相对 public 的路径，如 templates/sfx/boom.mp3
   url: string; // 静态 URL
   kind: TemplateKind;
+  // 图片分类（人物三视图/占位图/背景图/风格图/其他）；非图片为 null
+  category: ImageTemplateCategory | null;
 };
 
 const EXT_KIND: Record<string, TemplateKind> = {
@@ -84,7 +87,10 @@ async function walk(dir: string, base: string, out: TemplateEntry[]): Promise<vo
       await walk(full, rel, out);
     } else if (e.isFile()) {
       const kind = templateKind(extOf(e.name));
-      if (kind) out.push({ name: e.name, path: rel, url: `/${rel}`, kind });
+      if (kind) {
+        const category = kind === "image" ? imageCategoryOf(rel) : null;
+        out.push({ name: e.name, path: rel, url: `/${rel}`, kind, category });
+      }
     }
   }
 }

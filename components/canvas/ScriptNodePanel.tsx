@@ -53,11 +53,13 @@ export function ScriptNodePanel({
   node,
   onClose,
   onChange,
+  onSpawnChains,
   onDelete,
 }: {
   node: CanvasRFNode;
   onClose: () => void;
   onChange: (patch: Record<string, unknown>) => void;
+  onSpawnChains: (shots: { index: number; prompt: string; duration: number; linesText: string }[]) => void;
   onDelete: () => void;
 }) {
   const [script, setScript] = useState<string>((node.data.scriptText as string) ?? "");
@@ -221,6 +223,17 @@ export function ScriptNodePanel({
       const norm = normalizeShots(parsed);
       setShots(norm);
       onChange({ scriptText: script, scriptModelId, shots: norm });
+      if (!node.data.shotChainsSpawned) {
+        onChange({ shotChainsSpawned: true });
+        onSpawnChains(
+          norm.map((s) => ({
+            index: s.index,
+            prompt: s.finalPrompt || synthesizePrompt(s),
+            duration: s.duration,
+            linesText: linesToText(s.lines).trim(),
+          })),
+        );
+      }
       setGenProgress("");
     } catch (e) {
       setError(e instanceof Error ? e.message : "生成失败");
@@ -399,7 +412,6 @@ export function ScriptNodePanel({
         kind: "video" as const,
         assetId: s.videoAssetId as string,
         duration: Math.min(s.duration, 10),
-        subtitle: s.lines.map((l) => l.text).join("\n"),
       }));
       // 对白按镜次累计起点，映射为独立 A1 对白轨
       let t = 0;
@@ -411,6 +423,17 @@ export function ScriptNodePanel({
           return s.audioAssetId ? { assetId: s.audioAssetId, startTime: start, duration: dur } : null;
         })
         .filter((x): x is { assetId: string; startTime: number; duration: number } => !!x);
+      // 分镜字幕：每镜一条字幕，起点按镜次累计
+      let st = 0;
+      const subtitles = shots
+        .map((s) => {
+          const dur = Math.min(s.duration, 10);
+          const start = st;
+          st += dur;
+          const text = s.lines.map((l) => l.text).filter(Boolean).join("\n");
+          return text ? { startTime: start, duration: dur, text } : null;
+        })
+        .filter((x): x is { startTime: number; duration: number; text: string } => !!x);
       const res = await fetch("/api/export", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -419,6 +442,7 @@ export function ScriptNodePanel({
           ...(EXPORT_RATIOS[exportRatio] ?? EXPORT_RATIOS["16:9"]),
           clips,
           voice,
+          subtitles,
           burnSubtitle: !noSubtitle,
         }),
       });

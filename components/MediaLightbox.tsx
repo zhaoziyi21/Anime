@@ -1,10 +1,12 @@
 "use client";
 
+import { useEffect } from "react";
 import { X } from "lucide-react";
 
 export type MediaPreviewItem = {
   kind: "IMAGE" | "VIDEO" | "AUDIO" | "TEXT";
   assetId?: string;
+  src?: string;
   text?: string;
   title?: string;
 };
@@ -19,6 +21,16 @@ export function MediaLightbox({
   item: MediaPreviewItem;
   onClose: () => void;
 }) {
+  const src = item.src ?? (item.assetId ? `/api/files/${item.assetId}` : undefined);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+
   return (
     <div
       className="fixed inset-0 z-[80] flex items-center justify-center bg-black/70 p-4"
@@ -41,31 +53,31 @@ export function MediaLightbox({
             {item.title}
           </div>
         )}
-        {item.kind === "IMAGE" && item.assetId && (
+        {item.kind === "IMAGE" && src && (
           // eslint-disable-next-line @next/next/no-img-element
           <img
-            src={`/api/files/${item.assetId}`}
+            src={src}
             alt={item.title ?? ""}
             className="max-h-[85vh] max-w-[85vw] rounded-lg object-contain"
           />
         )}
-        {item.kind === "VIDEO" && item.assetId && (
+        {item.kind === "VIDEO" && src && (
           // eslint-disable-next-line jsx-a11y/media-has-caption
           <video
-            src={`/api/files/${item.assetId}`}
+            src={src}
             controls
             autoPlay
             className="max-h-[85vh] max-w-[85vw] rounded-lg"
           />
         )}
-        {item.kind === "AUDIO" && item.assetId && (
+        {item.kind === "AUDIO" && src && (
           <div className="rounded-2xl bg-white p-6 shadow-soft">
             <div className="mb-3 truncate text-center text-sm font-medium text-ink-700">
               {item.title || "音频"}
             </div>
             {/* eslint-disable-next-line jsx-a11y/media-has-caption */}
             <audio
-              src={`/api/files/${item.assetId}`}
+              src={src}
               controls
               autoPlay
               className="w-[420px] max-w-[80vw]"

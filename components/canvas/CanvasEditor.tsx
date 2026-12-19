@@ -19,6 +19,7 @@ import "@xyflow/react/dist/style.css";
 import {
   Check,
   ChevronDown,
+  ChevronUp,
   Plus,
   ShoppingBag,
   Download,
@@ -27,12 +28,25 @@ import {
   Redo2,
   Save,
   Trash2,
+  Lock,
+  LockOpen,
+  GripVertical,
+  Box,
+  FolderOpen,
+  Library,
+  Type,
+  Image as ImageIcon,
+  Video,
+  AudioLines,
+  Scissors,
+  Clapperboard,
 } from "lucide-react";
 import { NodeView } from "./NodeView";
 import { EdgeView } from "./EdgeView";
 import type { CanvasRFNode, CanvasRFEdge, NodeResult } from "@/lib/canvasTypes";
 import { NODE_TYPE_LABELS, type NodeType } from "@/lib/nodeTypes";
 import { NODE_INPUTS, OUTPUT_PORT_ID, isConnectable, defaultTargetPort } from "@/lib/nodePorts";
+import type { RefItem } from "@/lib/nodeGenerate";
 import { randomUUID } from "@/lib/uuid";
 import { NodeEditorPanel } from "./NodeEditorPanel";
 import { ScriptNodePanel } from "./ScriptNodePanel";
@@ -40,13 +54,15 @@ import { EditorNodePanel } from "./EditorNodePanel";
 import { AssetsPanel } from "./AssetsPanel";
 import { LibraryPanel } from "./LibraryPanel";
 import { PublishDialog } from "@/components/works/PublishDialog";
-import { Magnetic } from "@/components/ui/Magnetic";
 
 const nodeTypes = { base: NodeView };
 const edgeTypes = { base: EdgeView };
 
-// 只允许单一来源的输入口（首帧/尾帧/音色）：已有一条时拒绝再连
-const EXCLUSIVE_PORTS = new Set(["firstFrame", "lastFrame", "voice"]);
+// 统一输入口允许多来源；编辑器多口也不限制单一来源（对白/BGM/音效可多条）
+const EXCLUSIVE_PORTS = new Set<string>();
+
+const CONNECTION_SNAP_RADIUS = 1_000_000;
+const DOCK_SNAP_THRESHOLD = 24;
 
 // 新增 source→target 边是否会成环：判断 target 能否沿现有边到达 source
 function wouldCreateCycle(source: string, target: string, edges: CanvasRFEdge[]): boolean {
@@ -78,6 +94,41 @@ function nextNodeLabel(type: NodeType, nodes: CanvasRFNode[]): string {
 type PanelKey = "nodes" | "assets" | "library";
 type ProjectCanvas = { id: string; name: string };
 
+const DOCK_TABS: {
+  key: PanelKey;
+  label: string;
+  icon: typeof Box;
+}[] = [
+  {
+    key: "nodes",
+    label: "节点",
+    icon: Box,
+  },
+  {
+    key: "assets",
+    label: "资产",
+    icon: FolderOpen,
+  },
+  {
+    key: "library",
+    label: "素材库",
+    icon: Library,
+  },
+];
+
+const NODE_PANEL_ITEMS: {
+  type: NodeType;
+  description: string;
+  icon: typeof Type;
+}[] = [
+  { type: "TEXT", description: "提示词、文案与剧本", icon: Type },
+  { type: "IMAGE", description: "生成或引用图片", icon: ImageIcon },
+  { type: "VIDEO", description: "生成或引用视频", icon: Video },
+  { type: "AUDIO", description: "配音、音效与背景音", icon: AudioLines },
+  { type: "EDITOR", description: "多轨时间线剪辑", icon: Scissors },
+  { type: "SCRIPT", description: "剧本生成结构化分镜", icon: Clapperboard },
+];
+
 export function CanvasEditor({ canvasId }: { canvasId: string }) {
   const router = useRouter();
   const { screenToFlowPosition, fitView, deleteElements } = useReactFlow();
@@ -97,6 +148,22 @@ export function CanvasEditor({ canvasId }: { canvasId: string }) {
   const [publishing, setPublishing] = useState(false);
   const [savePulse, setSavePulse] = useState(false);
   const [shakeDel, setShakeDel] = useState(false);
+  const [locked, setLocked] = useState(false);
+  const [dockPos, setDockPos] = useState<{ left: number; top: number } | null>(null);
+  const [dockCollapsed, setDockCollapsed] = useState(false);
+
+  const canvasAreaRef = useRef<HTMLDivElement>(null);
+  const dockRef = useRef<HTMLDivElement>(null);
+  const tabBarRef = useRef<HTMLDivElement>(null);
+  const dockDragRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    originLeft: number;
+    originTop: number;
+    moved: boolean;
+  } | null>(null);
+  const suppressDockClickRef = useRef(false);
 
   const nodesRef = useRef(nodes);
   const edgesRef = useRef(edges);
@@ -325,6 +392,15 @@ export function CanvasEditor({ canvasId }: { canvasId: string }) {
     // 删除连线同样由 onDelete 统一提交，避免撤销栈重复记录。
   }
 
+  const isValidConnection = useCallback((conn: Connection | CanvasRFEdge) => {
+    const sourceNode = nodesRef.current.find((n) => n.id === conn.source);
+    const targetNode = nodesRef.current.find((n) => n.id === conn.target);
+    if (!sourceNode || !targetNode) return false;
+    if (conn.source === conn.target) return false;
+    const targetPort = conn.targetHandle ?? "";
+    return isConnectable(sourceNode.data.type, targetNode.data.type, targetPort);
+  }, []);
+
   function onConnect(conn: Connection) {
     const sourceNode = nodesRef.current.find((n) => n.id === conn.source);
     const targetNode = nodesRef.current.find((n) => n.id === conn.target);
@@ -361,6 +437,7 @@ export function CanvasEditor({ canvasId }: { canvasId: string }) {
     const next = [...edgesRef.current, edge];
     setEdgesAndRef(next);
     commit(nodesRef.current, next);
+    autoMentionTarget(conn.target, conn.source);
   }
 
   function onReconnect(oldEdge: CanvasRFEdge, conn: Connection) {
@@ -388,12 +465,48 @@ export function CanvasEditor({ canvasId }: { canvasId: string }) {
   }
 
   function onNodeDragStart() {
-    // 拖动节点时隐藏编辑面板（需求 1）
-    setSelectedId(null);
+    // 拖动节点时隐藏编辑面板（需求 1）；锁定后保持打开，方便拖节点进剪辑器
+    if (!locked) setSelectedId(null);
   }
 
-  function onNodeDragStop() {
+  // 拖拽节点结束后：若拖到了剪辑器节点上，自动按类型连线（视频/图片→video，音频→voice，分镜→shots）
+  function onNodeDragStop(_event: MouseEvent | TouchEvent, node: CanvasRFNode) {
+    autoConnectToEditor(node);
     commit(nodesRef.current, edgesRef.current);
+  }
+
+  function autoConnectToEditor(node: CanvasRFNode) {
+    const editor = nodesRef.current.find((n) => n.data.type === "EDITOR" && n.id !== node.id);
+    if (!editor) return;
+    const targetPort = defaultTargetPort(node.data.type, "EDITOR");
+    if (!targetPort) return; // 文本等没有可连到剪辑器的输入口
+    if (
+      edgesRef.current.some(
+        (e) => e.source === node.id && e.target === editor.id && e.data?.targetPort === targetPort,
+      )
+    )
+      return;
+    const w = node.measured?.width ?? 180;
+    const h = node.measured?.height ?? 160;
+    const ew = editor.measured?.width ?? 180;
+    const eh = editor.measured?.height ?? 160;
+    const ix = Math.max(node.position.x, editor.position.x);
+    const iy = Math.max(node.position.y, editor.position.y);
+    const iw = Math.min(node.position.x + w, editor.position.x + ew) - ix;
+    const ih = Math.min(node.position.y + h, editor.position.y + eh) - iy;
+    if (iw <= 0 || ih <= 0) return;
+    // 重叠面积需达到被拖节点面积的 30%，避免仅擦边就误连线
+    if (iw * ih < w * h * 0.3) return;
+    const edge: CanvasRFEdge = {
+      id: randomUUID(),
+      source: node.id,
+      target: editor.id,
+      sourceHandle: OUTPUT_PORT_ID,
+      targetHandle: targetPort,
+      type: "base",
+      data: { sourcePort: OUTPUT_PORT_ID, targetPort },
+    };
+    setEdgesAndRef([...edgesRef.current, edge]);
   }
 
   function onNodeClick(_e: React.MouseEvent, node: CanvasRFNode) {
@@ -458,6 +571,121 @@ export function CanvasEditor({ canvasId }: { canvasId: string }) {
     commit(nodesRef.current, next);
   }
 
+  // 连线后自动在目标提示词里 @ 源节点（生成类节点；允许重复）
+  function autoMentionTarget(targetId: string, sourceId: string) {
+    const target = nodesRef.current.find((n) => n.id === targetId);
+    const source = nodesRef.current.find((n) => n.id === sourceId);
+    if (!target || !source) return;
+    const t = target.data.type as NodeType;
+    if (!["TEXT", "IMAGE", "VIDEO", "AUDIO", "SCRIPT"].includes(t)) return;
+    const field = t === "SCRIPT" ? "scriptText" : "prompt";
+    const name = (source.data.label as string) || NODE_TYPE_LABELS[source.data.type];
+    const prompt = (target.data[field] as string) ?? "";
+    const sep = prompt && !/[ \n]$/.test(prompt) ? " " : "";
+    const nextPrompt = `${prompt}${sep}@${name}`;
+    const refs = (target.data.refs as RefItem[] | undefined) ?? [];
+    const nextRefs = refs.some((r) => r.id === sourceId)
+      ? refs
+      : [...refs, { id: sourceId, name, kind: source.data.type, type: "node" as const }];
+    updateNodeData(targetId, { [field]: nextPrompt, refs: nextRefs });
+  }
+
+  // 断开连线后，从目标提示词里移除该源节点的所有 @（不额外推撤销，交由 onDelete 统一处理）
+  function removeMentionFromTarget(targetId: string, sourceId: string) {
+    const target = nodesRef.current.find((n) => n.id === targetId);
+    if (!target) return;
+    const t = target.data.type as NodeType;
+    if (!["TEXT", "IMAGE", "VIDEO", "AUDIO", "SCRIPT"].includes(t)) return;
+    const field = t === "SCRIPT" ? "scriptText" : "prompt";
+    const refs = (target.data.refs as RefItem[] | undefined) ?? [];
+    const entry = refs.find((r) => r.id === sourceId);
+    if (!entry) return;
+    const prompt = (target.data[field] as string) ?? "";
+    const nextPrompt = prompt.split(`@${entry.name}`).join("");
+    const nextRefs = refs.filter((r) => r.id !== sourceId);
+    const next = nodesRef.current.map((n) =>
+      n.id === targetId ? { ...n, data: { ...n.data, [field]: nextPrompt, refs: nextRefs } } : n,
+    );
+    setNodesAndRef(next);
+  }
+
+  // 脚本节点生成分镜后：每个镜头自动新建「图片→视频→音频」节点链并连线，脚本节点也连编辑器 shots
+  function spawnShotChains(shots: { index: number; prompt: string; duration: number; linesText: string }[]) {
+    const scriptNode = nodesRef.current.find((n) => n.id === selectedId);
+    if (!scriptNode) return;
+    const editor = nodesRef.current.find((n) => n.data.type === "EDITOR");
+    const newNodes: CanvasRFNode[] = [];
+    const newEdges: CanvasRFEdge[] = [];
+    const baseX = scriptNode.position.x + 240;
+    const baseY = scriptNode.position.y;
+
+    const addEdge = (source: string, target: string, targetPort: string) => {
+      newEdges.push({
+        id: randomUUID(),
+        source,
+        target,
+        sourceHandle: OUTPUT_PORT_ID,
+        targetHandle: targetPort,
+        type: "base",
+        data: { sourcePort: OUTPUT_PORT_ID, targetPort },
+      });
+    };
+
+    let col = 0;
+    for (const shot of shots) {
+      const x = baseX + col * 260;
+      col += 1;
+      const imgId = randomUUID();
+      const imgLabel = `镜头${shot.index}·图`;
+      newNodes.push({
+        id: imgId,
+        type: "base",
+        position: { x, y: baseY },
+        data: { type: "IMAGE" as NodeType, label: imgLabel, prompt: shot.prompt },
+      });
+      const vidId = randomUUID();
+      const vidLabel = `镜头${shot.index}·视频`;
+      newNodes.push({
+        id: vidId,
+        type: "base",
+        position: { x, y: baseY + 160 },
+        data: {
+          type: "VIDEO" as NodeType,
+          label: vidLabel,
+          prompt: `首帧：@${imgLabel} ${shot.prompt}`.trim(),
+          refs: [{ id: imgId, name: imgLabel, kind: "IMAGE", type: "node" }],
+          videoDur: Math.max(5, Math.min(shot.duration, 10)),
+        },
+      });
+      addEdge(imgId, vidId, "input");
+      if (editor) addEdge(vidId, editor.id, "video");
+      if (shot.linesText) {
+        const audId = randomUUID();
+        const audLabel = `镜头${shot.index}·配音`;
+        newNodes.push({
+          id: audId,
+          type: "base",
+          position: { x, y: baseY + 320 },
+          data: { type: "AUDIO" as NodeType, label: audLabel, prompt: shot.linesText, audioMode: "tts" },
+        });
+        if (editor) addEdge(audId, editor.id, "voice");
+      }
+    }
+
+    if (editor) {
+      const already = edgesRef.current.some(
+        (e) => e.source === scriptNode.id && e.target === editor.id && e.data?.targetPort === "shots",
+      );
+      if (!already) addEdge(scriptNode.id, editor.id, "shots");
+    }
+
+    const nextNodes = [...nodesRef.current, ...newNodes];
+    const nextEdges = [...edgesRef.current, ...newEdges];
+    setNodesAndRef(nextNodes);
+    setEdgesAndRef(nextEdges);
+    commit(nextNodes, nextEdges);
+  }
+
   function updateNodeData(id: string, patch: Record<string, unknown>) {
     const next = nodesRef.current.map((n) =>
       n.id === id ? { ...n, data: { ...n.data, ...patch } } : n,
@@ -520,6 +748,12 @@ export function CanvasEditor({ canvasId }: { canvasId: string }) {
     nodes: CanvasRFNode[];
     edges: CanvasRFEdge[];
   }) {
+    // 断开连线时，从目标提示词移除该源节点的所有 @
+    const deletedNodeIds = new Set(deletedNodes.map((n) => n.id));
+    for (const e of deletedEdges) {
+      if (deletedNodeIds.has(e.target)) continue;
+      removeMentionFromTarget(e.target, e.source);
+    }
     const snapshot = deleteSnapshotRef.current;
     deleteSnapshotRef.current = null;
     if (snapshot) {
@@ -607,6 +841,146 @@ export function CanvasEditor({ canvasId }: { canvasId: string }) {
       router.push(`/canvas/${d.canvas.id}`);
     }
   }
+
+  const clampDockPosition = useCallback((left: number, top: number) => {
+    const area = canvasAreaRef.current;
+    const dock = dockRef.current;
+    if (!area || !dock) return { left, top };
+    const margin = 8;
+    const maxLeft = Math.max(margin, area.clientWidth - dock.offsetWidth - margin);
+    const maxTop = Math.max(margin, area.clientHeight - dock.offsetHeight - margin);
+    return {
+      left: Math.min(Math.max(margin, left), maxLeft),
+      top: Math.min(Math.max(margin, top), maxTop),
+    };
+  }, []);
+
+  const snapDockPosition = useCallback((left: number, top: number) => {
+    const area = canvasAreaRef.current;
+    const dock = dockRef.current;
+    if (!area || !dock) return { left, top };
+    const margin = 8;
+    const maxLeft = Math.max(margin, area.clientWidth - dock.offsetWidth - margin);
+    const maxTop = Math.max(margin, area.clientHeight - dock.offsetHeight - margin);
+    let nextLeft = left;
+    let nextTop = top;
+    if (nextLeft - margin <= DOCK_SNAP_THRESHOLD) nextLeft = margin;
+    else if (maxLeft - nextLeft <= DOCK_SNAP_THRESHOLD) nextLeft = maxLeft;
+    if (nextTop - margin <= DOCK_SNAP_THRESHOLD) nextTop = margin;
+    else if (maxTop - nextTop <= DOCK_SNAP_THRESHOLD) nextTop = maxTop;
+    return {
+      left: Math.min(Math.max(margin, nextLeft), maxLeft),
+      top: Math.min(Math.max(margin, nextTop), maxTop),
+    };
+  }, []);
+
+  function onDockPointerDown(e: React.PointerEvent<HTMLDivElement>) {
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    if (dockDragRef.current) return;
+    const dock = dockRef.current;
+    const area = canvasAreaRef.current;
+    if (!dock || !area) return;
+
+    const dockRect = dock.getBoundingClientRect();
+    const areaRect = area.getBoundingClientRect();
+    const drag = {
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      originLeft: dockRect.left - areaRect.left,
+      originTop: dockRect.top - areaRect.top,
+      moved: false,
+    };
+    dockDragRef.current = drag;
+
+    const onMove = (ev: PointerEvent) => {
+      if (ev.pointerId !== drag.pointerId) return;
+      const dx = ev.clientX - drag.startX;
+      const dy = ev.clientY - drag.startY;
+      if (!drag.moved && Math.hypot(dx, dy) < 6) return;
+      drag.moved = true;
+      ev.preventDefault();
+      setDockPos(snapDockPosition(drag.originLeft + dx, drag.originTop + dy));
+    };
+    const onUp = (ev: PointerEvent) => {
+      if (ev.pointerId !== drag.pointerId) return;
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+      dockDragRef.current = null;
+      if (drag.moved) {
+        suppressDockClickRef.current = true;
+        window.setTimeout(() => {
+          suppressDockClickRef.current = false;
+        }, 80);
+      }
+    };
+    window.addEventListener("pointermove", onMove, { passive: false });
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+  }
+
+  function setDockCollapsedAndAnchor(next: boolean) {
+    const dock = dockRef.current;
+    const area = canvasAreaRef.current;
+    if (!dockPos || !dock || !area) {
+      setDockCollapsed(next);
+      return;
+    }
+    const areaRect = area.getBoundingClientRect();
+    const keepBottom = dock.getBoundingClientRect().bottom - areaRect.top;
+    setDockCollapsed(next);
+    requestAnimationFrame(() => {
+      const d = dockRef.current;
+      const a = canvasAreaRef.current;
+      if (!d || !a) return;
+      const aRect = a.getBoundingClientRect();
+      const newBottom = d.getBoundingClientRect().bottom - aRect.top;
+      setDockPos((p) => (p ? snapDockPosition(p.left, p.top + (keepBottom - newBottom)) : p));
+    });
+  }
+
+  function toggleDockCollapsed() {
+    setDockCollapsedAndAnchor(!dockCollapsed);
+  }
+
+  function selectDockTab(next: PanelKey) {
+    if (suppressDockClickRef.current) return;
+    setPanel(next);
+    if (dockCollapsed) setDockCollapsedAndAnchor(false);
+  }
+
+  function addAssetToCanvas(asset: { id: string; name: string; kind: string }) {
+    const type: NodeType =
+      asset.kind === "IMAGE"
+        ? "IMAGE"
+        : asset.kind === "VIDEO"
+          ? "VIDEO"
+          : asset.kind === "AUDIO"
+            ? "AUDIO"
+            : "TEXT";
+    addNode(type, undefined, { assetId: asset.id, label: asset.name });
+  }
+
+  useEffect(() => {
+    if (!dockPos) return;
+    const clamped = clampDockPosition(dockPos.left, dockPos.top);
+    if (clamped.left !== dockPos.left || clamped.top !== dockPos.top) {
+      setDockPos(clamped);
+    }
+  }, [panel, dockPos, clampDockPosition]);
+
+  useEffect(() => {
+    const onResize = () => {
+      setDockPos((prev) => {
+        if (!prev) return prev;
+        const clamped = clampDockPosition(prev.left, prev.top);
+        return clamped.left === prev.left && clamped.top === prev.top ? prev : clamped;
+      });
+    };
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, [clampDockPosition]);
 
   const selectedNode = selectedId ? nodes.find((n) => n.id === selectedId) : null;
 
@@ -702,6 +1076,15 @@ export function CanvasEditor({ canvasId }: { canvasId: string }) {
             {savePulse ? <Check className="h-4 w-4 animate-pop" /> : <Save className="h-4 w-4" />}
           </button>
           <button
+            onClick={() => setLocked((v) => !v)}
+            className={`rounded p-1.5 transition ${
+              locked ? "bg-brand-50 text-brand-600" : "text-ink-500 hover:bg-ink-50"
+            }`}
+            title={locked ? "剪辑器已锁定：拖节点不关闭面板" : "锁定剪辑器：拖节点时保持面板打开"}
+          >
+            {locked ? <Lock className="h-4 w-4" /> : <LockOpen className="h-4 w-4" />}
+          </button>
+          <button
             onClick={() => {
               if (shakeDel) return;
               setShakeDel(true);
@@ -735,6 +1118,7 @@ export function CanvasEditor({ canvasId }: { canvasId: string }) {
 
       {/* 画布区 */}
       <div
+        ref={canvasAreaRef}
         className="relative flex-1"
         onDrop={onDrop}
         onDragOver={(e) => {
@@ -751,6 +1135,7 @@ export function CanvasEditor({ canvasId }: { canvasId: string }) {
             onNodesChange={onNodesChange}
             onEdgesChange={onEdgesChange}
             onConnect={onConnect}
+            isValidConnection={isValidConnection}
             onReconnect={onReconnect}
             onNodeClick={onNodeClick}
             onNodeDragStart={onNodeDragStart}
@@ -763,6 +1148,7 @@ export function CanvasEditor({ canvasId }: { canvasId: string }) {
             proOptions={{ hideAttribution: true }}
             minZoom={0.2}
             maxZoom={2}
+            connectionRadius={CONNECTION_SNAP_RADIUS}
           >
             <Background variant={BackgroundVariant.Dots} gap={22} size={1.5} color="#4a443d" />
             <Controls />
@@ -776,6 +1162,7 @@ export function CanvasEditor({ canvasId }: { canvasId: string }) {
             node={selectedNode}
             onClose={() => setSelectedId(null)}
             onChange={(patch) => updateNodeData(selectedNode.id, patch)}
+            onSpawnChains={spawnShotChains}
             onDelete={() => deleteNode(selectedNode.id)}
           />
         ) : selectedNode && selectedNode.data.type === "EDITOR" ? (
@@ -809,48 +1196,92 @@ export function CanvasEditor({ canvasId }: { canvasId: string }) {
             onDelete={() => deleteNode(selectedNode.id)}
           />
         ) : null}
-      </div>
 
-      {/* 底部面板 */}
-      <div className="absolute bottom-3 left-1/2 -translate-x-1/2">
-        <Magnetic>
-          <div className="flex overflow-hidden rounded-xl border border-ink-200 bg-white shadow-soft">
-            {(["nodes", "assets", "library"] as PanelKey[]).map((p) => (
-              <button
-                key={p}
-                onClick={() => setPanel(p)}
-                className={`px-4 py-2 text-sm transition ${
-                  panel === p ? "bg-brand text-white" : "text-ink-600 hover:bg-ink-50"
-                }`}
-              >
-                {p === "nodes" ? "节点" : p === "assets" ? "资产" : "素材库"}
-              </button>
-            ))}
-          </div>
-        </Magnetic>
-      </div>
+        <div
+          ref={dockRef}
+          className="absolute flex flex-col items-center gap-2"
+          onDragOver={(e) => e.stopPropagation()}
+          onDrop={(e) => e.stopPropagation()}
+          style={
+            dockPos
+              ? { left: dockPos.left, top: dockPos.top }
+              : { left: "50%", bottom: 12, transform: "translateX(-50%)" }
+          }
+        >
+          {!dockCollapsed && (
+            <div className="w-[min(880px,calc(100vw-24px))] overflow-hidden rounded-2xl border-2 border-ink-200 bg-white shadow-soft-lg">
+              <div className="min-h-[260px] max-h-[min(58vh,520px)] overflow-y-auto p-4">
+                {panel === "nodes" ? (
+                  <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
+                    {NODE_PANEL_ITEMS.map(({ type, description, icon: Icon }) => (
+                      <button
+                        key={type}
+                        type="button"
+                        onClick={() => addNode(type)}
+                        className="group flex min-h-[112px] flex-col items-start justify-between gap-2 rounded-xl border border-ink-200 bg-ink-100 p-4 text-left transition hover:border-brand hover:shadow-soft"
+                      >
+                        <span className="flex h-10 w-10 items-center justify-center rounded-lg bg-ink-50 text-ink-400 transition group-hover:text-brand">
+                          <Icon className="h-5 w-5" />
+                        </span>
+                        <span>
+                          <span className="block text-sm font-semibold text-ink-700">
+                            {NODE_TYPE_LABELS[type]}
+                          </span>
+                          <span className="mt-1 block text-xs text-ink-400">{description}</span>
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                ) : panel === "assets" ? (
+                  <AssetsPanel onAdd={addAssetToCanvas} />
+                ) : (
+                  <LibraryPanel onAdd={addAssetToCanvas} />
+                )}
+              </div>
+            </div>
+          )}
 
-      {/* 面板内容 */}
-      <div className="absolute bottom-14 left-1/2 w-[520px] -translate-x-1/2 rounded-xl border border-ink-200 bg-white p-3 shadow-soft">
-        {panel === "nodes" ? (
-          <div className="grid grid-cols-3 gap-2">
-            {(["TEXT", "IMAGE", "VIDEO", "AUDIO", "EDITOR", "SCRIPT"] as NodeType[]).map(
-              (t) => (
+          <div
+            ref={tabBarRef}
+            onPointerDown={onDockPointerDown}
+            className="flex cursor-grab touch-none select-none items-center gap-1 rounded-xl border-2 border-ink-200 bg-white p-1.5 shadow-soft active:cursor-grabbing"
+          >
+            <span className="flex h-9 w-8 shrink-0 items-center justify-center text-ink-400">
+              <GripVertical className="h-5 w-5" />
+            </span>
+            {DOCK_TABS.map((tab) => {
+              const Icon = tab.icon;
+              return (
                 <button
-                  key={t}
-                  onClick={() => addNode(t)}
-                  className="rounded-lg border border-ink-200 px-3 py-2 text-sm text-ink-700 transition hover:border-brand hover:text-brand"
+                  key={tab.key}
+                  type="button"
+                  onClick={() => selectDockTab(tab.key)}
+                  aria-pressed={panel === tab.key}
+                  className={`flex items-center gap-2 rounded-lg px-4 py-2.5 text-base font-medium transition sm:px-6 ${
+                    panel === tab.key
+                      ? "bg-brand text-white"
+                      : "text-ink-600 hover:bg-ink-100"
+                  }`}
                 >
-                  {NODE_TYPE_LABELS[t]}
+                  <Icon className="h-4 w-4" />
+                  {tab.label}
                 </button>
-              ),
-            )}
+              );
+            })}
+            <button
+              type="button"
+              onClick={toggleDockCollapsed}
+              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-ink-500 hover:bg-ink-100"
+              title={dockCollapsed ? "展开" : "收起"}
+            >
+              {dockCollapsed ? (
+                <ChevronUp className="h-5 w-5" />
+              ) : (
+                <ChevronDown className="h-5 w-5" />
+              )}
+            </button>
           </div>
-        ) : panel === "assets" ? (
-          <AssetsPanel onAdd={(asset) => addNode(asset.kind === "IMAGE" ? "IMAGE" : asset.kind === "VIDEO" ? "VIDEO" : asset.kind === "AUDIO" ? "AUDIO" : "TEXT", undefined, { assetId: asset.id, label: asset.name })} />
-        ) : (
-          <LibraryPanel onAdd={(asset) => addNode(asset.kind === "IMAGE" ? "IMAGE" : asset.kind === "VIDEO" ? "VIDEO" : asset.kind === "AUDIO" ? "AUDIO" : "TEXT", undefined, { assetId: asset.id, label: asset.name })} />
-        )}
+        </div>
       </div>
 
       {publishing && (

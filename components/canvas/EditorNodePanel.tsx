@@ -11,11 +11,17 @@ import {
   Music,
   Mic,
   Volume2,
+  VolumeX,
+  Captions,
+  Pencil,
   ArrowUp,
   ArrowDown,
   ZoomIn,
   ZoomOut,
   Maximize2,
+  Minimize2,
+  Maximize,
+  Minimize,
   Scissors,
   Play,
   Pause,
@@ -33,6 +39,7 @@ import {
   trimClipToRange,
   type Timeline,
   type TimelineClip,
+  type SubtitleCue,
 } from "@/lib/timeline";
 
 // 剪辑器节点：多轨时间线（V 视频 / A3 BGM，A1 对白 / A2 音效暂挂片段上）。
@@ -217,6 +224,32 @@ async function pollJob(jobId: string, opts?: { timeoutMs?: number }) {
   }
 }
 
+// 读取视频真实时长（浏览器 metadata），失败/超时回退到 fallback。
+function probeVideoDuration(assetId: string, fallback = 5): Promise<number> {
+  return new Promise((resolve) => {
+    const v = document.createElement("video");
+    v.preload = "metadata";
+    let settled = false;
+    let timer: number | undefined;
+    const finish = (d: number) => {
+      if (settled) return;
+      settled = true;
+      if (timer !== undefined) window.clearTimeout(timer);
+      v.removeAttribute("src");
+      try {
+        v.load();
+      } catch {
+        // ignore
+      }
+      resolve(Number.isFinite(d) && d > 0 ? d : fallback);
+    };
+    timer = window.setTimeout(() => finish(fallback), 4000);
+    v.addEventListener("loadedmetadata", () => finish(v.duration), { once: true });
+    v.addEventListener("error", () => finish(fallback), { once: true });
+    v.src = `/api/files/${assetId}`;
+  });
+}
+
 export function EditorNodePanel({
   node,
   nodes,
@@ -255,6 +288,10 @@ export function EditorNodePanel({
   const [pxPerSec, setPxPerSec] = useState(DEFAULT_PX_PER_SEC);
   const [playhead, setPlayhead] = useState(0);
   const [playing, setPlaying] = useState(false);
+  const [previewLarge, setPreviewLarge] = useState(false);
+  const [fullscreen, setFullscreen] = useState(false);
+  // 字幕弹窗：null=关闭；{text} 新增；{id,text} 编辑
+  const [subtitleDialog, setSubtitleDialog] = useState<{ id?: string; text: string } | null>(null);
   const [inPoint, setInPoint] = useState<number | null>(null);
   const [outPoint, setOutPoint] = useState<number | null>(null);
   const [editMode, setEditMode] = useState<"select" | "roll">("select");
@@ -270,6 +307,8 @@ export function EditorNodePanel({
   const playheadRef = useRef(0);
   const previewVideoRef = useRef<HTMLVideoElement | null>(null);
   const playingClipRef = useRef<TimelineClip | null>(null);
+  // 连续播放：防止 timeupdate + ended 对同一片段重复「前进」
+  const advanceGuardRef = useRef(false);
   const audioElsRef = useRef<Map<string, HTMLAudioElement>>(new Map());
   const timelineRef = useRef(timeline);
   const trackRef = useRef<HTMLDivElement>(null);
@@ -328,124 +367,140 @@ export function EditorNodePanel({
   // 读入边：自动把已连接节点的产物导入对应轨道
   // shots → V（分镜）；video/image → V；voice → A1 对白；sfx → A2 音效；bgm / 旧 audio → A3 BGM
   useEffect(() => {
-    const tl = migrateEditorData(node.data.editor);
-    const clipsToAdd: TimelineClip[] = [];
-    const voiceToAdd: TimelineClip[] = [];
-    const sfxToAdd: TimelineClip[] = [];
-    const bgmToAdd: TimelineClip[] = [];
-    const firstVId = tl.tracks.V[0]?.id;
-    const imported = importedRef.current;
-    for (const e of edges) {
-      if (e.target !== node.id) continue;
-      const src = nodes.find((n) => n.id === e.source);
-      if (!src) continue;
-      const port = e.data?.targetPort ?? e.targetHandle;
-      const name = (src.data.label as string) || "素材";
+    let cancelled = false;
+    (async () => {
+      const tl = migrateEditorData(node.data.editor);
+      const clipsToAdd: TimelineClip[] = [];
+      const voiceToAdd: TimelineClip[] = [];
+      const sfxToAdd: TimelineClip[] = [];
+      const bgmToAdd: TimelineClip[] = [];
+      const firstVId = tl.tracks.V[0]?.id;
+      const imported = importedRef.current;
+      for (const e of edges) {
+        if (e.target !== node.id) continue;
+        const src = nodes.find((n) => n.id === e.source);
+        if (!src) continue;
+        const port = e.data?.targetPort ?? e.targetHandle;
+        const name = (src.data.label as string) || "素材";
 
-      // SCRIPT 分镜：按镜序导入已生成的视频/图片
-      if (port === "shots") {
-        const shots = (src.data.shots as { videoAssetId?: string; imageAssetId?: string; duration?: number; index?: number }[] | undefined) ?? [];
-        for (const s of shots) {
-          const shotAssetId = s.videoAssetId || s.imageAssetId;
-          if (!shotAssetId || imported.has(shotAssetId)) continue;
-          if (clipsToAdd.some((c) => c.assetId === shotAssetId)) continue;
+        // SCRIPT 分镜：按镜序导入已生成的视频/图片
+        if (port === "shots") {
+          const shots = (src.data.shots as { videoAssetId?: string; imageAssetId?: string; duration?: number; index?: number }[] | undefined) ?? [];
+          for (const s of shots) {
+            const shotAssetId = s.videoAssetId || s.imageAssetId;
+            if (!shotAssetId || imported.has(shotAssetId)) continue;
+            if (clipsToAdd.some((c) => c.assetId === shotAssetId)) continue;
+            clipsToAdd.push({
+              id: randomUUID(),
+              assetId: shotAssetId,
+              name: `${name}·${s.index ?? ""}`.trim(),
+              kind: s.videoAssetId ? "video" : "image",
+              trackId: "V",
+              startTime: 0,
+              // 视频镜读真实时长；图片镜保留分镜声明的展示时长
+              duration: s.videoAssetId ? 0 : Math.max(1, s.duration ?? 5),
+              sourceStart: 0,
+            });
+          }
+          continue;
+        }
+
+        const assetId = (src.data.resultAssetId as string) || (src.data.assetId as string);
+        if (!assetId || imported.has(assetId)) continue;
+        if (port === "voice") {
+          if (!voiceToAdd.some((a) => a.assetId === assetId)) {
+            const voiceText = String((src.data.prompt as string) ?? "").trim();
+            voiceToAdd.push({
+              id: randomUUID(),
+              assetId,
+              name,
+              kind: "audio",
+              trackId: "A1",
+              startTime: 0,
+              duration: 3,
+              sourceStart: 0,
+              parentClipId: firstVId,
+              ...(voiceText ? { subtitle: voiceText } : {}),
+            });
+          }
+        } else if (port === "sfx") {
+          if (!sfxToAdd.some((a) => a.assetId === assetId)) {
+            sfxToAdd.push({
+              id: randomUUID(),
+              assetId,
+              name,
+              kind: "audio",
+              trackId: "A2",
+              startTime: 0,
+              duration: 3,
+              sourceStart: 0,
+              parentClipId: firstVId,
+            });
+          }
+        } else if (port === "bgm" || port === "audio") {
+          if (!bgmToAdd.some((b) => b.assetId === assetId)) {
+            bgmToAdd.push({
+              id: randomUUID(),
+              assetId,
+              name,
+              kind: "audio",
+              trackId: "A3",
+              startTime: 0,
+              duration: 1,
+              sourceStart: 0,
+              autoFill: true,
+              volume: 0.6,
+            });
+          }
+        } else if (!clipsToAdd.some((c) => c.assetId === assetId)) {
           clipsToAdd.push({
             id: randomUUID(),
-            assetId: shotAssetId,
-            name: `${name}·${s.index ?? ""}`.trim(),
-            kind: s.videoAssetId ? "video" : "image",
+            assetId,
+            name,
+            kind: src.data.type === "IMAGE" ? "image" : "video",
             trackId: "V",
             startTime: 0,
-            // 视频镜实际生成时长为 min(duration,10)，保持一致；图片镜按声明时长展示
-            duration: s.videoAssetId ? Math.min(Math.max(1, s.duration ?? 5), 10) : Math.max(1, s.duration ?? 5),
+            // 视频读真实时长（0 占位），图片默认 1s
+            duration: src.data.type === "IMAGE" ? 1 : 0,
             sourceStart: 0,
           });
         }
-        continue;
       }
 
-      const assetId = (src.data.resultAssetId as string) || (src.data.assetId as string);
-      if (!assetId || imported.has(assetId)) continue;
-      if (port === "voice") {
-        if (!voiceToAdd.some((a) => a.assetId === assetId)) {
-          voiceToAdd.push({
-            id: randomUUID(),
-            assetId,
-            name,
-            kind: "audio",
-            trackId: "A1",
-            startTime: 0,
-            duration: 3,
-            sourceStart: 0,
-            parentClipId: firstVId,
-          });
-        }
-      } else if (port === "sfx") {
-        if (!sfxToAdd.some((a) => a.assetId === assetId)) {
-          sfxToAdd.push({
-            id: randomUUID(),
-            assetId,
-            name,
-            kind: "audio",
-            trackId: "A2",
-            startTime: 0,
-            duration: 3,
-            sourceStart: 0,
-            parentClipId: firstVId,
-          });
-        }
-      } else if (port === "bgm" || port === "audio") {
-        if (!bgmToAdd.some((b) => b.assetId === assetId)) {
-          bgmToAdd.push({
-            id: randomUUID(),
-            assetId,
-            name,
-            kind: "audio",
-            trackId: "A3",
-            startTime: 0,
-            duration: 1,
-            sourceStart: 0,
-            autoFill: true,
-            volume: 0.6,
-          });
-        }
-      } else if (!clipsToAdd.some((c) => c.assetId === assetId)) {
-        clipsToAdd.push({
-          id: randomUUID(),
-          assetId,
-          name,
-          kind: src.data.type === "IMAGE" ? "image" : "video",
-          trackId: "V",
-          startTime: 0,
-          duration: 5,
-          sourceStart: 0,
+      // 视频片段读取真实时长（图片片段已在上面填好时长）
+      for (const c of clipsToAdd) {
+        if (c.kind === "video") c.duration = await probeVideoDuration(c.assetId, 5);
+      }
+      if (cancelled) return;
+
+      // 仅追加「轨道中尚不存在的素材」，绝不重排已有片段（否则会覆盖用户手动排序）
+      const Vnew = clipsToAdd.filter((x) => !tl.tracks.V.some((c) => c.assetId === x.assetId));
+      const A1new = voiceToAdd.filter((x) => !tl.tracks.A1.some((a) => a.assetId === x.assetId));
+      const A2new = sfxToAdd.filter((x) => !tl.tracks.A2.some((a) => a.assetId === x.assetId));
+      const A3new = bgmToAdd.filter((x) => !tl.tracks.A3.some((b) => b.assetId === x.assetId));
+
+      if (Vnew.length || A1new.length || A2new.length || A3new.length) {
+        const next = renumber({
+          ...tl,
+          tracks: {
+            ...tl.tracks,
+            V: [...tl.tracks.V, ...Vnew],
+            A1: [...tl.tracks.A1, ...A1new],
+            A2: [...tl.tracks.A2, ...A2new],
+            A3: [...tl.tracks.A3, ...A3new],
+          },
         });
+        for (const c of Vnew) imported.add(c.assetId);
+        for (const a of A1new) imported.add(a.assetId);
+        for (const a of A2new) imported.add(a.assetId);
+        for (const b of A3new) imported.add(b.assetId);
+        setTimeline(next);
+        onChangeNoUndo({ editor: next });
       }
-    }
-    // 仅追加「轨道中尚不存在的素材」，绝不重排已有片段（否则会覆盖用户手动排序）
-    const Vnew = clipsToAdd.filter((x) => !tl.tracks.V.some((c) => c.assetId === x.assetId));
-    const A1new = voiceToAdd.filter((x) => !tl.tracks.A1.some((a) => a.assetId === x.assetId));
-    const A2new = sfxToAdd.filter((x) => !tl.tracks.A2.some((a) => a.assetId === x.assetId));
-    const A3new = bgmToAdd.filter((x) => !tl.tracks.A3.some((b) => b.assetId === x.assetId));
-
-    if (Vnew.length || A1new.length || A2new.length || A3new.length) {
-      const next = renumber({
-        ...tl,
-        tracks: {
-          ...tl.tracks,
-          V: [...tl.tracks.V, ...Vnew],
-          A1: [...tl.tracks.A1, ...A1new],
-          A2: [...tl.tracks.A2, ...A2new],
-          A3: [...tl.tracks.A3, ...A3new],
-        },
-      });
-      for (const c of Vnew) imported.add(c.assetId);
-      for (const a of A1new) imported.add(a.assetId);
-      for (const a of A2new) imported.add(a.assetId);
-      for (const b of A3new) imported.add(b.assetId);
-      setTimeline(next);
-      onChangeNoUndo({ editor: next });
-    }
+    })();
+    return () => {
+      cancelled = true;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [edges, nodes]);
 
@@ -501,15 +556,17 @@ export function EditorNodePanel({
     }
   }
 
-  function addClip(asset: Asset) {
+  async function addClip(asset: Asset) {
+    const kind = asset.kind === "VIDEO" ? "video" : "image";
+    const duration = kind === "video" ? await probeVideoDuration(asset.id, 5) : 1;
     const clip: TimelineClip = {
       id: randomUUID(),
       assetId: asset.id,
       name: asset.name,
-      kind: asset.kind === "VIDEO" ? "video" : "image",
+      kind,
       trackId: "V",
       startTime: 0,
-      duration: 5,
+      duration,
       sourceStart: 0,
       transitionOut: undefined,
     };
@@ -720,6 +777,44 @@ export function EditorNodePanel({
     });
   }
 
+  function addSubtitleCue(text: string) {
+    const cue: SubtitleCue = {
+      id: randomUUID(),
+      text,
+      startTime: safePlayhead,
+      duration: clamp(Math.min(3, Math.max(1, total - safePlayhead)), 1, 600),
+    };
+    persist({ ...timeline, subtitles: [...timeline.subtitles, cue] });
+  }
+
+  function openAddSubtitle() {
+    setSubtitleDialog({ text: "" });
+  }
+
+  function openEditSubtitle(cue: SubtitleCue) {
+    setSubtitleDialog({ id: cue.id, text: cue.text });
+  }
+
+  function confirmSubtitleDialog() {
+    if (!subtitleDialog) return;
+    const text = subtitleDialog.text.trim();
+    setSubtitleDialog(null);
+    if (!text) return;
+    if (subtitleDialog.id) patchSubtitleCue(subtitleDialog.id, { text });
+    else addSubtitleCue(text);
+  }
+
+  function patchSubtitleCue(id: string, patch: Partial<SubtitleCue>) {
+    persist({
+      ...timeline,
+      subtitles: timeline.subtitles.map((s) => (s.id === id ? { ...s, ...patch } : s)),
+    });
+  }
+
+  function removeSubtitleCue(id: string) {
+    persist({ ...timeline, subtitles: timeline.subtitles.filter((s) => s.id !== id) });
+  }
+
   function zoomIn() {
     setPxPerSec((p) => clamp(Math.round(p * 1.25), MIN_PX_PER_SEC, MAX_PX_PER_SEC));
   }
@@ -814,6 +909,8 @@ export function EditorNodePanel({
       let next = timeline;
       for (const a of added) {
         if (a.kind === "VIDEO" || a.kind === "IMAGE") {
+          const kind = a.kind === "VIDEO" ? "video" : "image";
+          const duration = kind === "video" ? await probeVideoDuration(a.id, 5) : 1;
           next = {
             ...next,
             tracks: {
@@ -824,10 +921,10 @@ export function EditorNodePanel({
                   id: randomUUID(),
                   assetId: a.id,
                   name: a.name,
-                  kind: a.kind === "VIDEO" ? "video" : "image",
+                  kind,
                   trackId: "V",
                   startTime: 0,
-                  duration: 5,
+                  duration,
                   sourceStart: 0,
                 },
               ],
@@ -1058,8 +1155,42 @@ export function EditorNodePanel({
   }
 
   function togglePlay() {
-    if (playing) stopPlayback();
-    else setPlaying(true);
+    if (playing) {
+      stopPlayback();
+      return;
+    }
+    // 播放头已到结尾/出点：从头（或入点）重新播放，避免点了没反应
+    const end = outPoint ?? total;
+    if (safePlayhead >= end - 0.05) {
+      const restart = inPoint ?? 0;
+      playheadRef.current = restart;
+      setPlayhead(restart);
+    }
+    setPlaying(true);
+  }
+
+  // 当前视频片段播完（或自然结束）后，前进到下一段；没有下一段则停止。
+  function advanceFromClip(clip: TimelineClip) {
+    if (advanceGuardRef.current) return;
+    advanceGuardRef.current = true;
+    const end = outPoint ?? total;
+    const clipEnd = clip.startTime + clip.duration;
+    if (clipEnd >= end - 1e-6) {
+      setPlayhead(Math.min(end, total));
+      stopPlayback();
+      return;
+    }
+    const next = timelineRef.current.tracks.V.find((c) => c.startTime >= clipEnd - 1e-6);
+    if (!next) {
+      setPlayhead(clipEnd);
+      stopPlayback();
+      return;
+    }
+    playingClipRef.current = next.kind === "video" ? next : null;
+    previewVideoRef.current?.pause();
+    playheadRef.current = next.startTime;
+    setPlayhead(next.startTime);
+    syncPreviewAudio(next.startTime);
   }
 
   // 播放：视频片段原生播放（含音频），图片/空隙用 rAF 推进
@@ -1068,6 +1199,7 @@ export function EditorNodePanel({
     const clip = currentClip;
     if (clip?.kind === "video") {
       playingClipRef.current = clip;
+      advanceGuardRef.current = false;
       const v = previewVideoRef.current;
       if (!v) return;
       const start = () => {
@@ -1110,7 +1242,7 @@ export function EditorNodePanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [playing, total, inPoint, outPoint, currentClip?.id, currentClip?.kind]);
 
-  // 视频 timeupdate → 同步播放头；片段播完停止
+  // 视频 timeupdate/ended → 同步播放头；片段播完自动接下一段（连续播放，直到时间线结尾/出点）
   useEffect(() => {
     const v = previewVideoRef.current;
     if (!v || !playing) return;
@@ -1118,19 +1250,31 @@ export function EditorNodePanel({
       const clip = playingClipRef.current;
       if (!clip || clip.kind !== "video") return;
       const t = clip.startTime + (v.currentTime - clip.sourceStart);
-      if (t >= clip.startTime + clip.duration) {
-        setPlayhead(clip.startTime + clip.duration);
-        stopPlayback();
+      const end = outPoint ?? total;
+      const clipEnd = clip.startTime + clip.duration;
+      const effectiveEnd = Math.min(clipEnd, end);
+      if (t >= effectiveEnd - 1e-6) {
+        advanceFromClip(clip);
         return;
       }
       playheadRef.current = t;
       setPlayhead(t);
       syncPreviewAudio(t);
     };
+    // 视频自然结束（源时长 ≤ 片段时长、或最后一段 timeupdate 未到边界）时也前进，避免卡住
+    const onEnded = () => {
+      const clip = playingClipRef.current;
+      if (!clip || clip.kind !== "video") return;
+      advanceFromClip(clip);
+    };
     v.addEventListener("timeupdate", onTime);
-    return () => v.removeEventListener("timeupdate", onTime);
+    v.addEventListener("ended", onEnded);
+    return () => {
+      v.removeEventListener("timeupdate", onTime);
+      v.removeEventListener("ended", onEnded);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [playing, currentClip?.id]);
+  }, [playing, currentClip?.id, outPoint, total]);
 
   // 暂停时：拖动播放头 → 预览 seek
   useEffect(() => {
@@ -1157,6 +1301,12 @@ export function EditorNodePanel({
     }
   }, [playing]);
 
+  // 静音片段：预览视频跟随 clip.muted（点静音后预览也不出声）
+  useEffect(() => {
+    const v = previewVideoRef.current;
+    if (v) v.muted = currentClip?.muted ?? false;
+  }, [currentClip?.id, currentClip?.muted]);
+
   async function doExport() {
     if (!clips.length) {
       setError("请先添加视频片段");
@@ -1182,6 +1332,18 @@ export function EditorNodePanel({
       const exportSfx = timeline.tracks.A2
         .map((a) => trimClipToRange(a, rangeStart, rangeEnd))
         .filter((a): a is TimelineClip => !!a);
+      // 独立字幕轨：手动字幕 + 对白音频片段自动字幕（文本来自音频节点）
+      const autoCues = timeline.tracks.A1
+        .filter((a) => typeof a.subtitle === "string" && a.subtitle!.trim())
+        .map((a) => ({ text: a.subtitle!.trim(), startTime: a.startTime, duration: a.duration }));
+      const exportSubtitles = [...autoCues, ...timeline.subtitles]
+        .map((s) => {
+          const start = Math.max(s.startTime, rangeStart);
+          const end = Math.min(s.startTime + s.duration, rangeEnd);
+          if (end - start < 0.001) return null;
+          return { startTime: start - rangeStart, duration: end - start, text: s.text };
+        })
+        .filter((s): s is { startTime: number; duration: number; text: string } => !!s);
       const res = await fetch("/api/export", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -1193,7 +1355,7 @@ export function EditorNodePanel({
             assetId: c.assetId,
             duration: c.duration,
             trimStart: c.sourceStart || undefined,
-            subtitle: c.subtitle || undefined,
+            muted: c.muted || undefined,
             transition: c.transitionOut?.type === "none" ? undefined : c.transitionOut?.type ?? "none",
             transitionDuration: c.transitionOut?.type === "crossfade" ? c.transitionOut.duration : undefined,
           })),
@@ -1219,6 +1381,7 @@ export function EditorNodePanel({
             duration: b.autoFill ? undefined : (b.duration || undefined),
             sourceStart: b.sourceStart || undefined,
           })),
+          subtitles: exportSubtitles,
           burnSubtitle: !noSubtitle,
         }),
       });
@@ -1239,7 +1402,13 @@ export function EditorNodePanel({
   }
 
   return (
-    <div className="absolute inset-x-0 bottom-0 z-10 flex max-h-[72vh] flex-col border-t border-ink-200 bg-white shadow-soft">
+    <div
+      className={`${
+        fullscreen
+          ? "fixed inset-0 z-50"
+          : "absolute inset-x-0 bottom-0 z-10 max-h-[72vh]"
+      } flex flex-col border-t border-ink-200 bg-white shadow-soft`}
+    >
       <div className="flex items-center justify-between border-b border-ink-200 px-4 py-2">
         <div className="flex items-center gap-2">
           <input
@@ -1302,6 +1471,13 @@ export function EditorNodePanel({
               </button>
             </>
           )}
+          <button
+            onClick={() => setFullscreen((v) => !v)}
+            className="rounded p-1.5 text-ink-400 transition hover:bg-ink-50 hover:text-ink-700"
+            title={fullscreen ? "退出全屏" : "全屏"}
+          >
+            {fullscreen ? <Minimize className="h-4 w-4" /> : <Maximize className="h-4 w-4" />}
+          </button>
           <button onClick={onClose} className="text-ink-400 hover:text-ink-700">
             <X className="h-4 w-4" />
           </button>
@@ -1320,17 +1496,38 @@ export function EditorNodePanel({
       )}
 
       {clips.length > 0 && (
-        <div className="flex items-center gap-2 border-b border-ink-200 bg-ink-50 px-4 py-2">
-          <button
-            onClick={togglePlay}
-            className="inline-flex items-center gap-1 rounded-lg bg-ink-800 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-ink-900"
-            title="播放/暂停 (Space)"
-          >
-            {playing ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
-            {playing ? "暂停" : "播放"}
-          </button>
-          <div className="min-w-0 flex-1">
-            <ClipPreview clip={currentClip} videoRef={previewVideoRef} />
+        <div className="border-b border-ink-200 bg-ink-50 px-4 py-3">
+          <div className="flex items-center gap-3">
+            <button
+              onClick={togglePlay}
+              className="inline-flex items-center gap-2 rounded-xl bg-brand px-5 py-2.5 text-sm font-semibold text-white shadow-soft transition hover:bg-brand-600"
+              title="播放/暂停 (Space)"
+            >
+              {playing ? <Pause className="h-5 w-5" /> : <Play className="h-5 w-5" />}
+              {playing ? "暂停" : "播放"}
+            </button>
+            <div className="flex items-center gap-1.5 text-xs tabular-nums text-ink-500">
+              <span className="font-mono">{formatTimecode(safePlayhead)}</span>
+              <span className="text-ink-300">/</span>
+              <span className="font-mono">{formatTimecode(total)}</span>
+            </div>
+            <div className="ml-auto flex items-center gap-1">
+              <button
+                onClick={() => setPreviewLarge((v) => !v)}
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition ${
+                  previewLarge
+                    ? "border-brand bg-brand-50 text-brand-700"
+                    : "border-ink-200 text-ink-600 hover:bg-ink-50"
+                }`}
+                title={previewLarge ? "缩小预览" : "放大预览"}
+              >
+                {previewLarge ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
+                {previewLarge ? "缩小" : "放大"}
+              </button>
+            </div>
+          </div>
+          <div className="mt-3 flex justify-center">
+            <ClipPreview clip={currentClip} videoRef={previewVideoRef} large={previewLarge} />
           </div>
         </div>
       )}
@@ -1624,6 +1821,16 @@ export function EditorNodePanel({
                 <AssetAdd label="添加 BGM" assets={audios} onAdd={addBgm} />
               </div>
             </div>
+
+            {/* 字幕轨 S */}
+            <SubtitleTrackRow
+              cues={timeline.subtitles}
+              total={total}
+              pxPerSec={pxPerSec}
+              onEdit={openEditSubtitle}
+              onPatch={patchSubtitleCue}
+              onRemove={removeSubtitleCue}
+            />
           </div>
         </div>
 
@@ -1659,8 +1866,64 @@ export function EditorNodePanel({
           <AssetAdd label="添加片段 (V)" assets={videos} onAdd={addClip} />
           <AssetAdd label="添加对白 (A1)" assets={audios} onAdd={(a) => addAudioClip("A1", a)} />
           <AssetAdd label="添加音效 (A2)" assets={audios} onAdd={(a) => addAudioClip("A2", a)} />
+          <button
+            onClick={openAddSubtitle}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-ink-200 px-3 py-1 text-xs text-ink-700 hover:bg-ink-50"
+            title="在播放头处添加一条字幕"
+          >
+            <Captions className="h-3.5 w-3.5" /> 添加字幕 (S)
+          </button>
         </div>
       </div>
+
+      {subtitleDialog && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
+          onClick={() => setSubtitleDialog(null)}
+        >
+          <div
+            className="w-full max-w-md rounded-xl border border-ink-200 bg-white p-4 shadow-soft"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="mb-2 flex items-center justify-between">
+              <span className="text-sm font-medium text-ink-800">
+                {subtitleDialog.id ? "编辑字幕" : "添加字幕"}
+              </span>
+              <button onClick={() => setSubtitleDialog(null)} className="rounded p-1 text-ink-400 hover:bg-ink-100" title="关闭">
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <textarea
+              autoFocus
+              value={subtitleDialog.text}
+              onChange={(e) => setSubtitleDialog({ ...subtitleDialog, text: e.target.value })}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+                  e.preventDefault();
+                  confirmSubtitleDialog();
+                }
+              }}
+              rows={3}
+              placeholder="输入字幕文字（可多行）"
+              className="w-full resize-y rounded-lg border border-ink-200 bg-ink-50 px-3 py-2 text-sm text-ink-800 outline-none focus:border-brand"
+            />
+            <div className="mt-3 flex justify-end gap-2">
+              <button
+                onClick={() => setSubtitleDialog(null)}
+                className="rounded-lg border border-ink-200 px-3 py-1.5 text-sm text-ink-600 hover:bg-ink-50"
+              >
+                取消
+              </button>
+              <button
+                onClick={confirmSubtitleDialog}
+                className="rounded-lg bg-brand px-4 py-1.5 text-sm font-medium text-white hover:bg-brand-600"
+              >
+                {subtitleDialog.id ? "保存" : "插入"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -1668,35 +1931,37 @@ export function EditorNodePanel({
 function ClipPreview({
   clip,
   videoRef,
+  large,
 }: {
   clip: TimelineClip | undefined;
   videoRef: React.RefObject<HTMLVideoElement | null>;
+  large?: boolean;
 }) {
+  const boxClass = `relative flex w-full items-center justify-center overflow-hidden rounded-xl bg-ink-900 shadow-inner transition-[max-width] duration-200 ${
+    large ? "aspect-video max-w-4xl" : "aspect-video max-w-md"
+  }`;
   if (!clip) {
-    return (
-      <div className="flex h-24 items-center justify-center rounded bg-ink-900 text-xs text-ink-400">
-        将播放头移到片段上预览
-      </div>
-    );
+    return <div className={`${boxClass} text-xs text-ink-400`}>将播放头移到片段上预览</div>;
   }
   if (clip.kind === "image") {
     return (
-      <div className="flex h-24 items-center justify-center rounded bg-ink-900">
+      <div className={boxClass}>
         {/* eslint-disable-next-line @next/next/no-img-element */}
-        <img src={`/api/files/${clip.assetId}`} className="h-full object-contain" alt="" />
+        <img src={`/api/files/${clip.assetId}`} className="h-full w-full object-contain" alt="" />
       </div>
     );
   }
   return (
-    <div className="flex h-24 items-center justify-center rounded bg-ink-900">
+    <div className={boxClass}>
       {/* eslint-disable-next-line jsx-a11y/media-has-caption */}
       <video
         key={clip.assetId}
         ref={videoRef}
         src={`/api/files/${clip.assetId}`}
-        className="h-full object-contain"
+        className="h-full w-full object-contain"
         playsInline
         preload="auto"
+        muted={clip.muted ?? false}
       />
     </div>
   );
@@ -1785,6 +2050,111 @@ function AudioTrackRow({
               <div className={`h-3 w-full ${accent === "emerald" ? "text-emerald-500/60" : "text-amber-500/60"}`}>
                 <Waveform assetId={a.assetId} width={Math.max(40, a.duration * pxPerSec)} height={12} />
               </div>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+function SubtitleTrackRow({
+  cues,
+  total,
+  pxPerSec,
+  onEdit,
+  onPatch,
+  onRemove,
+}: {
+  cues: SubtitleCue[];
+  total: number;
+  pxPerSec: number;
+  onEdit: (cue: SubtitleCue) => void;
+  onPatch: (id: string, patch: Partial<SubtitleCue>) => void;
+  onRemove: (id: string) => void;
+}) {
+  const [drag, setDrag] = useState<{ id: string; startTime: number } | null>(null);
+  const dragFinalRef = useRef<{ id: string; startTime: number } | null>(null);
+
+  function beginDrag(e: React.PointerEvent<HTMLDivElement>, s: SubtitleCue) {
+    if ((e.target as HTMLElement).closest("button, input, textarea")) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const startX = e.clientX;
+    const base = s.startTime;
+    dragFinalRef.current = { id: s.id, startTime: base };
+    setDrag({ id: s.id, startTime: base });
+    const move = (ev: PointerEvent) => {
+      const st = clamp(base + (ev.clientX - startX) / pxPerSec, 0, Math.max(0, total));
+      dragFinalRef.current = { id: s.id, startTime: st };
+      setDrag({ id: s.id, startTime: st });
+    };
+    const up = () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+      setDrag(null);
+      const f = dragFinalRef.current;
+      dragFinalRef.current = null;
+      if (f && Math.abs(f.startTime - base) > 0.001) {
+        onPatch(f.id, { startTime: f.startTime });
+      }
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+  }
+
+  return (
+    <div className="flex border-t border-ink-100">
+      <div
+        className="flex shrink-0 items-center gap-1.5 border-r border-ink-100 p-2 text-xs font-medium text-ink-500"
+        style={{ width: LABEL_COL_W }}
+      >
+        <span className="h-2 w-2 rounded-full bg-sky-400" />
+        <Captions className="h-3.5 w-3.5" /> S 字幕
+      </div>
+      <div className="relative h-12 flex-1" style={{ minWidth: Math.max(0, total * pxPerSec) }}>
+        {cues.length === 0 && (
+          <div className="flex h-full items-center px-3 text-xs text-ink-400">
+            点下方「添加字幕」按钮，字幕会烧录进成片（导出可勾选去掉字幕）
+          </div>
+        )}
+        {cues.map((s) => {
+          const st = drag?.id === s.id ? drag.startTime : s.startTime;
+          const width = Math.max(80, s.duration * pxPerSec);
+          return (
+            <div
+              key={s.id}
+              className="absolute top-1 flex cursor-ew-resize items-center gap-1 overflow-hidden rounded border border-sky-200 bg-sky-50 px-1"
+              style={{ left: st * pxPerSec, width }}
+              onPointerDown={(e) => beginDrag(e, s)}
+              title="拖拽移动字幕"
+            >
+              <span className="min-w-0 flex-1 truncate text-[11px] text-ink-800" title={s.text}>
+                {s.text}
+              </span>
+              <input
+                type="number"
+                min={0.1}
+                max={600}
+                step={0.1}
+                value={s.duration}
+                onChange={(e) =>
+                  onPatch(s.id, { duration: clamp(parseFloat(e.target.value) || 1, 0.1, 600) })
+                }
+                className="w-11 shrink-0 rounded border border-transparent bg-transparent px-0.5 text-right text-[10px] tabular-nums text-ink-500 outline-none focus:border-sky-300 focus:bg-white"
+                onPointerDown={(e) => e.stopPropagation()}
+                title="字幕时长（秒）"
+              />
+              <button
+                onClick={() => onEdit(s)}
+                className="shrink-0 rounded p-0.5 text-ink-400 hover:bg-sky-100 hover:text-sky-700"
+                title="编辑字幕文字"
+              >
+                <Pencil className="h-3 w-3" />
+              </button>
+              <button onClick={() => onRemove(s.id)} className="shrink-0 text-ink-400 hover:text-red-600" title="删除字幕">
+                ×
+              </button>
             </div>
           );
         })}
@@ -1962,6 +2332,17 @@ function ClipBlock({
           {index + 1}. {clip.name}
         </span>
         <div className="flex items-center gap-0.5">
+          {clip.kind === "video" && (
+            <button
+              onClick={() => onPatch({ muted: !clip.muted })}
+              className={`rounded p-0.5 ${
+                clip.muted ? "bg-rose-50 text-rose-500" : "text-ink-400 hover:bg-ink-100"
+              }`}
+              title={clip.muted ? "已静音该段原声（点击恢复）" : "静音该段原声"}
+            >
+              {clip.muted ? <VolumeX className="h-3 w-3" /> : <Volume2 className="h-3 w-3" />}
+            </button>
+          )}
           <button
             disabled={index === 0}
             onClick={() => onMove(index - 1)}
@@ -2057,14 +2438,6 @@ function ClipBlock({
             title="转场时长（秒）"
           />
         )}
-      </div>
-      <div className="mt-1 flex items-center gap-1">
-        <input
-          value={clip.subtitle ?? ""}
-          onChange={(e) => onPatch({ subtitle: e.target.value })}
-          placeholder="字幕"
-          className="w-full rounded border border-ink-200 px-1.5 py-0.5 text-[10px]"
-        />
       </div>
     </div>
   );

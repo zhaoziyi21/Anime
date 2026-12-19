@@ -23,6 +23,10 @@ export type TextPayload = {
   prompt: string;
   maxTokens?: number;
   jsonMode?: boolean;
+  // 多模态文本模型「看图」用：图片资产 ID（客户端提交，服务端解析为 imageUrls 的 data URL）
+  imageIds?: string[];
+  // 已解析好的图片 data URL（供 OpenAI 兼容 provider 的 image_url 直接使用）
+  imageUrls?: string[];
 };
 
 export type ImagePayload = {
@@ -44,8 +48,14 @@ export type VideoPayload = {
   ratio?: "16:9" | "9:16" | "1:1";
   resolution?: VideoResolution;
   camera?: string; // 运镜提示词
-  firstFrameUrl?: string; // 首帧（图生视频）
-  lastFrameUrl?: string; // 尾帧
+  firstFrameUrl?: string; // 首帧（图生视频，公网 URL）
+  lastFrameUrl?: string; // 尾帧（公网 URL）
+  // 参考素材（Seedance 2.0 全模态参考；assetId 由 provider 解析成本地文件 → base64/上传）
+  firstFrameId?: string; // 首帧资产 ID
+  lastFrameId?: string; // 尾帧资产 ID
+  refImageIds?: string[]; // 参考图资产 ID
+  refVideoIds?: string[]; // 参考视频资产 ID
+  refAudioIds?: string[]; // 参考音频资产 ID
 };
 
 export type AudioPayload = {

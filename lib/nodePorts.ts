@@ -1,7 +1,7 @@
 import type { NodeType } from "@/lib/nodeTypes";
 
 // 连线的「带类型接口」定义。
-// 每个节点一个输出口（主产物），多个带类型的输入口（目标 handle）。
+// 每个节点一个输出口（主产物）；除编辑器外，每个节点一个统一输入口（accepts 列出可接受的来源类型）。
 
 export type PortKind = "text" | "image" | "video" | "audio" | "shots";
 
@@ -21,24 +21,16 @@ export type InputPort = {
   accepts: PortKind[]; // 接受的上游产物类型
 };
 
+// 统一输入口 id（除编辑器外所有节点共用一个输入口）
+export const UNIFIED_INPUT_PORT = "input";
+
 // 各节点的输入口（按顺序渲染在节点左侧）
 export const NODE_INPUTS: Record<NodeType, InputPort[]> = {
-  TEXT: [{ id: "ref", label: "参考文本", accepts: ["text"] }],
-  IMAGE: [
-    { id: "prompt", label: "提示词", accepts: ["text"] },
-    { id: "ref", label: "参考图", accepts: ["image"] },
-  ],
-  VIDEO: [
-    { id: "prompt", label: "提示词", accepts: ["text"] },
-    { id: "firstFrame", label: "首帧", accepts: ["image"] },
-    { id: "lastFrame", label: "尾帧", accepts: ["image"] },
-    { id: "ref", label: "参考图", accepts: ["image"] },
-  ],
-  AUDIO: [
-    { id: "prompt", label: "朗读文本", accepts: ["text"] },
-    { id: "voice", label: "参考音色", accepts: ["audio"] },
-  ],
-  SCRIPT: [{ id: "prompt", label: "梗概", accepts: ["text"] }],
+  TEXT: [{ id: UNIFIED_INPUT_PORT, label: "输入", accepts: ["text", "image"] }],
+  IMAGE: [{ id: UNIFIED_INPUT_PORT, label: "输入", accepts: ["text", "image"] }],
+  VIDEO: [{ id: UNIFIED_INPUT_PORT, label: "输入", accepts: ["text", "image", "video", "audio"] }],
+  AUDIO: [{ id: UNIFIED_INPUT_PORT, label: "输入", accepts: ["text", "audio"] }],
+  SCRIPT: [{ id: UNIFIED_INPUT_PORT, label: "输入", accepts: ["text"] }],
   EDITOR: [
     { id: "video", label: "视频片段", accepts: ["video", "image"] },
     { id: "voice", label: "对白", accepts: ["audio"] },
@@ -51,12 +43,13 @@ export const NODE_INPUTS: Record<NodeType, InputPort[]> = {
 export const OUTPUT_PORT_ID = "output";
 
 // 端口颜色（按产物类型，用于 handle 与连线）
-export const PORT_COLORS: Record<PortKind, string> = {
+export const PORT_COLORS: Record<PortKind | "input", string> = {
   text: "#7E9CB8",
   image: "#A79DA9",
   video: "#D98B8B",
   audio: "#6FA287",
   shots: "#6E7F8F",
+  input: "#8F8578", // 统一输入口（中性色）
 };
 
 // 判断「源节点 → 目标节点的某输入口」是否可连

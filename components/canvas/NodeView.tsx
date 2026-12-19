@@ -12,10 +12,11 @@ import {
   Scissors,
   ScrollText,
   Maximize2,
+  Plus,
   type LucideIcon,
 } from "lucide-react";
 import { NODE_TYPE_LABELS, type NodeType } from "@/lib/nodeTypes";
-import { NODE_INPUTS, NODE_OUTPUT, PORT_COLORS, OUTPUT_PORT_ID } from "@/lib/nodePorts";
+import { NODE_INPUTS, NODE_OUTPUT, PORT_COLORS, OUTPUT_PORT_ID, UNIFIED_INPUT_PORT } from "@/lib/nodePorts";
 import { TEXT_MODE_LABELS } from "@/lib/nodeDefaults";
 import type { CanvasNodeData } from "@/lib/canvasTypes";
 import { MediaLightbox, type MediaPreviewItem } from "@/components/MediaLightbox";
@@ -56,6 +57,19 @@ export function NodeView({ data, selected }: NodeProps) {
   const saveable = type === "TEXT" || type === "IMAGE" || type === "VIDEO" || type === "AUDIO";
   const currentAssetId = (d.resultAssetId as string) || (d.assetId as string) || undefined;
   const hasResult = type === "TEXT" ? typeof d.resultText === "string" && d.resultText.length > 0 : !!currentAssetId;
+  // 视频节点当前模式（供节点卡片展示）
+  const videoMode =
+    type === "VIDEO"
+      ? (() => {
+          const p = (d.prompt as string) ?? "";
+          const hasFirst = /首帧[：:]\s*@/.test(p);
+          const hasLast = /尾帧[：:]\s*@/.test(p);
+          if (hasFirst || hasLast) return hasLast ? "首尾帧" : "首帧";
+          const refs = (d.refs as { kind?: string }[] | undefined) ?? [];
+          if (refs.some((r) => ["IMAGE", "VIDEO", "AUDIO"].includes(String(r.kind)))) return "全模态参考";
+          return "文生视频";
+        })()
+      : null;
   const [saveState, setSaveState] = useState<"idle" | "saving" | "saved">("idle");
   const [saveErr, setSaveErr] = useState("");
 
@@ -95,8 +109,8 @@ export function NodeView({ data, selected }: NodeProps) {
   return (
     <div
       className={`relative min-w-[168px] max-w-[220px] rounded-xl border bg-white p-3 pl-6 shadow-soft transition ${
-        selected ? "border-brand ring-2 ring-brand/20" : "border-ink-200"
-      }`}
+        inputs.length > 1 ? "min-h-[170px]" : ""
+      } ${selected ? "border-brand ring-2 ring-brand/20" : "border-ink-200"}`}
     >
       {inputs.map((port, i) => (
         <Handle
@@ -106,17 +120,19 @@ export function NodeView({ data, selected }: NodeProps) {
           position={Position.Left}
           style={{
             top: `${((i + 1) / (inputs.length + 1)) * 100}%`,
-            background: PORT_COLORS[port.accepts[0]],
+            background: port.id === UNIFIED_INPUT_PORT ? PORT_COLORS.input : PORT_COLORS[port.accepts[0]],
           }}
-          className="!h-2.5 !w-2.5 !border-2 !border-white"
+          className="anime-port !flex !h-6 !w-6 items-center justify-center !border-2 !border-white !p-0 !text-white"
           title={`${port.label}（接受 ${port.accepts.join("/")}）`}
-        />
+        >
+          <Plus className="pointer-events-none h-3 w-3" strokeWidth={3} />
+        </Handle>
       ))}
       {inputs.length > 1 &&
         inputs.map((port, i) => (
           <span
             key={`label-${port.id}`}
-            className="pointer-events-none absolute left-1 text-[9px] leading-none text-ink-400"
+            className="pointer-events-none absolute left-5 text-[9px] leading-none text-ink-400"
             style={{
               top: `${((i + 1) / (inputs.length + 1)) * 100}%`,
               transform: "translateY(-50%)",
@@ -139,6 +155,7 @@ export function NodeView({ data, selected }: NodeProps) {
             {type === "TEXT" && TEXT_MODE_LABELS[d.textMode as keyof typeof TEXT_MODE_LABELS]
               ? `${NODE_TYPE_LABELS[type]} · ${TEXT_MODE_LABELS[d.textMode as keyof typeof TEXT_MODE_LABELS]}`
               : NODE_TYPE_LABELS[type]}
+            {videoMode ? ` · ${videoMode}` : ""}
           </div>
         </div>
       </div>
@@ -267,9 +284,11 @@ export function NodeView({ data, selected }: NodeProps) {
         type="source"
         position={Position.Right}
         style={{ background: PORT_COLORS[NODE_OUTPUT[type]] }}
-        className="!h-2.5 !w-2.5 !border-2 !border-white"
+        className="anime-port !flex !h-6 !w-6 items-center justify-center !border-2 !border-white !p-0 !text-white"
         title={`输出：${NODE_OUTPUT[type]}`}
-      />
+      >
+        <Plus className="pointer-events-none h-3 w-3" strokeWidth={3} />
+      </Handle>
 
       {preview &&
         typeof document !== "undefined" &&

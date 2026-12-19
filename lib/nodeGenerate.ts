@@ -1,4 +1,4 @@
-// 客户端节点生成编排：构建 payload、提交轮询、产物解析、上游拓扑排序。
+// 客户端节点生成编排：构建 payload、提交轮询、产物解析、上游拓扑排序、参考素材解析。
 // 供 NodeEditorPanel 复用（目标节点 + 自动拓扑上游节点）。
 import type { CanvasRFNode, CanvasRFEdge } from "./canvasTypes";
 import type { NodeType } from "./nodeTypes";
@@ -45,7 +45,10 @@ function assetUrl(assetId: string): string {
 // 可被 NodeEditorPanel / 自动拓扑生成的节点类型
 const GENERATABLE = new Set<NodeType>(["TEXT", "IMAGE", "VIDEO", "AUDIO"]);
 
-// 从 node.data 读取选项并构建 payload（含格式注入与冲突清洗）
+// @ 引用项（节点 / 素材 / 卡）
+export type RefItem = { id: string; name: string; kind: string; type: "asset" | "card" | "node" };
+
+// 从 node.data 读取选项并构建 payload（含格式注入与冲突清洗）。
 export function buildNodePayload(node: CanvasRFNode): {
   type: NodeType;
   modelId: string;
@@ -72,7 +75,6 @@ export function buildNodePayload(node: CanvasRFNode): {
   const firstFrameId = (d.firstFrameId as string) ?? "";
   const lastFrameId = (d.lastFrameId as string) ?? "";
 
-  // 隐藏默认提示词（系统指令）：图片/视频/音频作前缀，文本按模式拼接。
   const hidden = hiddenPromptFor(type, (d.textMode as TextMode) || undefined);
 
   let payload: Record<string, unknown>;
@@ -103,8 +105,8 @@ export function buildNodePayload(node: CanvasRFNode): {
     };
   } else {
     payload = {
-      prompt: hidden + rawPrompt, // 描述（拼默认词）
-      text: rawPrompt, // TTS 待朗读文本（不拼默认词，避免被读出来）
+      prompt: hidden + rawPrompt,
+      text: rawPrompt,
       mode: audioMode,
       language: audioLang,
       sampleRate: audioRate,
@@ -113,35 +115,320 @@ export function buildNodePayload(node: CanvasRFNode): {
   }
 
   const bindings = d.bindings as Record<string, unknown> | undefined;
-  const references = (d.refs as { id: string; type: string }[] | undefined)?.map((r) => ({ id: r.id, kind: r.type }));
+  const references = (d.refs as RefItem[] | undefined)
+    ?.filter((r) => r.type !== "node")
+    .map((r) => ({ id: r.id, kind: r.type }));
 
   return { type, modelId, payload, bindings, references };
+}
+
+// 收集某节点的「直接上游产物」：统一输入口按类型归集。
+export type UpstreamProduct = { port: string; kind: string; text?: string; assetId?: string };
+
+export function collectDirectUpstream(
+  nodeId: string,
+  nodes: CanvasRFNode[],
+  edges: CanvasRFEdge[],
+): { text: string[]; imageIds: string[]; videoIds: string[]; audioIds: string[] } {
+  const byId = new Map(nodes.map((n) => [n.id, n]));
+  const text: string[] = [];
+  const imageIds: string[] = [];
+  const videoIds: string[] = [];
+  const audioIds: string[] = [];
+  for (const e of edges) {
+    if (e.target !== nodeId) continue;
+    const src = byId.get(e.source);
+    if (!src) continue;
+    const product = resolveNodeProduct(src);
+    if (product.kind === "text" && product.text) text.push(product.text);
+    else if (product.kind === "image" && product.assetId) imageIds.push(product.assetId);
+    else if (product.kind === "video" && product.assetId) videoIds.push(product.assetId);
+    else if (product.kind === "audio" && product.assetId) audioIds.push(product.assetId);
+  }
+  return { text, imageIds, videoIds, audioIds };
+}
+
+// 视频节点的参考素材解析结果
+export type VideoResolvedRefs = {
+  mode: "text" | "first" | "last" | "reference";
+  firstFrameId?: string;
+  lastFrameId?: string;
+  refImageIds: string[];
+  refVideoIds: string[];
+  refAudioIds: string[];
+  text: string[];
+  prompt: string; // 已去掉首尾帧指令、已把 @节点名/素材名 改写为 @图片N/@视频N/@音频N
+  conflict: boolean; // 首尾帧与参考素材并存
+};
+
+type MediaInfo = { kind: "image" | "video" | "audio" | "text"; assetId?: string };
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+// 从提示词中移除「首帧：@name」/「尾帧：@name」指令，返回 (剩余提示词, firstFrameId, lastFrameId)
+function resolveFrameDirectives(
+  prompt: string,
+  names: string[],
+  mediaByName: Map<string, MediaInfo>,
+): { prompt: string; firstFrameId?: string; lastFrameId?: string } {
+  let out = prompt;
+  let firstFrameId: string | undefined;
+  let lastFrameId: string | undefined;
+  for (const name of names) {
+    const m = mediaByName.get(name);
+    if (!m || m.kind !== "image" || !m.assetId) continue;
+    const re = new RegExp(`(首帧|尾帧)[：:][\\s]*@${escapeRegExp(name)}`, "g");
+    const hits = [...out.matchAll(re)];
+    for (const hit of hits) {
+      if (hit[1] === "首帧" && !firstFrameId) firstFrameId = m.assetId;
+      if (hit[1] === "尾帧" && !lastFrameId) lastFrameId = m.assetId;
+    }
+    if (hits.length) out = out.replace(re, "");
+  }
+  return { prompt: out, firstFrameId, lastFrameId };
+}
+
+// 把提示词中的 @节点名/@素材名（图片/视频/音频）按第一次出现顺序改写为 @图片N/@视频N/@音频N；
+// 文本节点的 @ 名去掉（内容单独拼进提示词）。返回改写后的提示词与各类型素材顺序。
+function rewriteMentions(
+  prompt: string,
+  names: string[],
+  mediaByName: Map<string, MediaInfo>,
+): { prompt: string; refImageIds: string[]; refVideoIds: string[]; refAudioIds: string[]; mentioned: Set<string> } {
+  let out = prompt;
+  const counters: Record<"text" | "image" | "video" | "audio", number> = { text: 0, image: 0, video: 0, audio: 0 };
+  const tagByName = new Map<string, string>();
+  const refImageIds: string[] = [];
+  const refVideoIds: string[] = [];
+  const refAudioIds: string[] = [];
+  const mentioned = new Set<string>();
+
+  // 先去掉文本节点的 @ 名
+  for (const name of names) {
+    const m = mediaByName.get(name);
+    if (m?.kind === "text") {
+      out = out.split(`@${name}`).join("");
+    }
+  }
+
+  let pos = 0;
+  while (pos < out.length) {
+    const at = out.indexOf("@", pos);
+    if (at < 0) break;
+    let matched: { name: string; media: MediaInfo } | null = null;
+    for (const name of names) {
+      const m = mediaByName.get(name);
+      if (!m || m.kind === "text" || !m.assetId) continue;
+      if (out.startsWith(`@${name}`, at)) {
+        const next = out[at + 1 + name.length];
+        if (!next || !/[\w\u4e00-\u9fa5]/.test(next)) {
+          matched = { name, media: m };
+          break;
+        }
+      }
+    }
+    if (!matched) {
+      pos = at + 1;
+      continue;
+    }
+    let tag = tagByName.get(matched.name);
+    if (!tag) {
+      counters[matched.media.kind] += 1;
+      tag =
+        matched.media.kind === "image"
+          ? `@图片${counters.image}`
+          : matched.media.kind === "video"
+            ? `@视频${counters.video}`
+            : `@音频${counters.audio}`;
+      tagByName.set(matched.name, tag);
+      const id = matched.media.assetId!;
+      if (!mentioned.has(id)) {
+        mentioned.add(id);
+        if (matched.media.kind === "image") refImageIds.push(id);
+        else if (matched.media.kind === "video") refVideoIds.push(id);
+        else refAudioIds.push(id);
+      }
+    }
+    out = out.slice(0, at) + tag + out.slice(at + 1 + matched.name.length);
+    pos = at + tag.length;
+  }
+
+  return { prompt: out, refImageIds, refVideoIds, refAudioIds, mentioned };
+}
+
+// 解析视频节点的参考素材（首尾帧 / 全模态参考）与改写后的提示词。
+export function resolveVideoReferences(
+  node: CanvasRFNode,
+  nodes: CanvasRFNode[],
+  edges: CanvasRFEdge[],
+): VideoResolvedRefs {
+  const byId = new Map(nodes.map((n) => [n.id, n]));
+  const refs = (node.data.refs as RefItem[] | undefined) ?? [];
+  const rawPrompt = (node.data.prompt as string) ?? "";
+
+  const mediaByName = new Map<string, MediaInfo>();
+  for (const r of refs) {
+    if (r.type === "node") {
+      const src = byId.get(r.id);
+      if (!src) continue;
+      const p = resolveNodeProduct(src);
+      if (p.kind === "text") mediaByName.set(r.name, { kind: "text" });
+      else if (p.kind === "image" || p.kind === "video" || p.kind === "audio") {
+        if (p.assetId) mediaByName.set(r.name, { kind: p.kind, assetId: p.assetId });
+      }
+    } else if (r.type === "asset") {
+      const kind: MediaInfo["kind"] =
+        r.kind === "IMAGE" ? "image" : r.kind === "VIDEO" ? "video" : r.kind === "AUDIO" ? "audio" : "text";
+      mediaByName.set(r.name, kind === "text" ? { kind: "text" } : { kind, assetId: r.id });
+    }
+    // card：服务端解析，客户端不做编号
+  }
+  const names = [...mediaByName.keys()].sort((a, b) => b.length - a.length);
+
+  const frames = resolveFrameDirectives(rawPrompt, names, mediaByName);
+  const rewrite = rewriteMentions(frames.prompt, names, mediaByName);
+
+  // 已连接但未 @ 的素材，排在已 @ 的后面（按连线顺序）
+  const upstream = collectDirectUpstream(node.id, nodes, edges);
+  const appendUnique = (list: string[], ids: string[], mentioned: Set<string>, frames: Set<string>) => {
+    for (const id of ids) {
+      if (!mentioned.has(id) && !frames.has(id) && !list.includes(id)) list.push(id);
+    }
+  };
+  const frameIds = new Set<string>([frames.firstFrameId, frames.lastFrameId].filter(Boolean) as string[]);
+  appendUnique(rewrite.refImageIds, upstream.imageIds, rewrite.mentioned, frameIds);
+  appendUnique(rewrite.refVideoIds, upstream.videoIds, rewrite.mentioned, frameIds);
+  appendUnique(rewrite.refAudioIds, upstream.audioIds, rewrite.mentioned, frameIds);
+
+  const hasFirstLast = !!(frames.firstFrameId || frames.lastFrameId);
+  const hasRef =
+    rewrite.refImageIds.length > 0 || rewrite.refVideoIds.length > 0 || rewrite.refAudioIds.length > 0;
+
+  let mode: VideoResolvedRefs["mode"] = "text";
+  if (hasFirstLast) mode = frames.lastFrameId ? "last" : "first";
+  else if (hasRef) mode = "reference";
+
+  return {
+    mode,
+    firstFrameId: frames.firstFrameId,
+    lastFrameId: frames.lastFrameId,
+    refImageIds: rewrite.refImageIds,
+    refVideoIds: rewrite.refVideoIds,
+    refAudioIds: rewrite.refAudioIds,
+    text: upstream.text,
+    prompt: rewrite.prompt,
+    conflict: hasFirstLast && hasRef,
+  };
+}
+
+// 构建视频节点的最终 payload（含提示词组装与格式注入）。mode 可覆盖（用于冲突弹窗选择）。
+export function buildVideoPayload(
+  node: CanvasRFNode,
+  nodes: CanvasRFNode[],
+  edges: CanvasRFEdge[],
+  modeOverride?: "first" | "reference",
+): { modelId: string; payload: Record<string, unknown> } {
+  const d = node.data;
+  const modelId = (d.modelId as string) ?? "";
+  const videoRatio = (d.videoRatio as string) ?? "16:9";
+  const videoRes = (d.videoRes as string) ?? "720p";
+  const videoDur = (d.videoDur as number) ?? 5;
+  const videoCamera = (d.videoCamera as string) ?? "";
+
+  const vr = resolveVideoReferences(node, nodes, edges);
+  let firstFrameId = vr.firstFrameId;
+  let lastFrameId = vr.lastFrameId;
+  let refImageIds = vr.refImageIds;
+  let refVideoIds = vr.refVideoIds;
+  let refAudioIds = vr.refAudioIds;
+  if (modeOverride === "first") {
+    refImageIds = [];
+    refVideoIds = [];
+    refAudioIds = [];
+  } else if (modeOverride === "reference") {
+    firstFrameId = undefined;
+    lastFrameId = undefined;
+  }
+
+  const o = { ratio: videoRatio, seconds: videoDur, resolution: videoRes, camera: videoCamera || undefined };
+  const r = cleanFormatConflicts(vr.prompt, "VIDEO", o);
+  const hidden = hiddenPromptFor("VIDEO");
+  const isFrameMode = !!(firstFrameId || lastFrameId);
+  let finalPrompt =
+    hidden + r.prompt + (vr.text.length ? `\n${vr.text.join("\n")}` : "") + renderFormatSuffix("VIDEO", o);
+  // 首尾帧模式下，参考素材不会发送，去掉提示词里残留的 @图片N/@视频N/@音频N 标签
+  if (isFrameMode) finalPrompt = finalPrompt.replace(/@(图片|视频|音频)\d+/g, "");
+  const dim = VIDEO_DIMS[videoRatio] ?? VIDEO_DIMS["16:9"];
+
+  const payload: Record<string, unknown> = {
+    prompt: finalPrompt,
+    seconds: videoDur,
+    ratio: videoRatio,
+    resolution: videoRes,
+    camera: videoCamera || undefined,
+    width: dim.width,
+    height: dim.height,
+    ...(firstFrameId ? { firstFrameId, firstFrameUrl: assetUrl(firstFrameId) } : {}),
+    ...(lastFrameId ? { lastFrameId, lastFrameUrl: assetUrl(lastFrameId) } : {}),
+    ...(refImageIds.length ? { refImageIds } : {}),
+    ...(refVideoIds.length ? { refVideoIds } : {}),
+    ...(refAudioIds.length ? { refAudioIds } : {}),
+  };
+  return { modelId, payload };
 }
 
 // 提交 + 轮询，返回产物
 export async function runNodeGeneration(
   node: CanvasRFNode,
-  ctx?: { upstreamText?: string[]; refImageUrls?: string[]; firstFrameAssetId?: string; voiceAssetId?: string },
+  ctx?: { text?: string[]; imageIds?: string[]; videoIds?: string[]; audioIds?: string[]; voiceAssetId?: string },
+  nodes?: CanvasRFNode[],
+  edges?: CanvasRFEdge[],
 ): Promise<{ assetId?: string; text?: string }> {
   if (!GENERATABLE.has(node.data.type)) throw new Error("该节点类型不支持自动生成");
-  const { type, modelId, payload, bindings, references } = buildNodePayload(node);
-  if (!modelId) throw new Error("节点未选择模型");
 
-  // 注入上游上下文：让中间节点在自动拓扑里也能拿到自己的上游文本/参考图/首帧/音色
-  if (ctx?.upstreamText?.length) {
-    const p = String(payload.prompt ?? "");
-    payload.prompt = p ? `${p}\n${ctx.upstreamText.join("\n")}` : ctx.upstreamText.join("\n");
+  let type: NodeType;
+  let modelId: string;
+  let payload: Record<string, unknown>;
+  let bindings: Record<string, unknown> | undefined;
+  let references: { id: string; kind: string }[] | undefined;
+
+  if (node.data.type === "VIDEO" && nodes && edges) {
+    const built = buildVideoPayload(node, nodes, edges);
+    type = "VIDEO";
+    modelId = built.modelId;
+    payload = built.payload;
+    bindings = node.data.bindings as Record<string, unknown> | undefined;
+    references = ((node.data.refs as RefItem[] | undefined) ?? [])
+      .filter((r) => r.type !== "node")
+      .map((r) => ({ id: r.id, kind: r.type }));
+  } else {
+    const built = buildNodePayload(node);
+    type = built.type;
+    modelId = built.modelId;
+    payload = built.payload;
+    bindings = built.bindings;
+    references = built.references;
+
+    // 注入上游上下文：文本 / 参考图 / 音色
+    if (ctx?.text?.length) {
+      const p = String(payload.prompt ?? "");
+      payload.prompt = p ? `${p}\n${ctx.text.join("\n")}` : ctx.text.join("\n");
+    }
+    if (type === "IMAGE" && ctx?.imageIds?.length) {
+      const existing = (payload.refImageIds as string[] | undefined) ?? [];
+      payload.refImageIds = [...existing, ...ctx.imageIds];
+      const urls = ctx.imageIds.map((id) => assetUrl(id));
+      const u = (payload.refImageUrls as string[] | undefined) ?? [];
+      payload.refImageUrls = [...u, ...urls];
+    }
+    if (type === "AUDIO" && ctx?.voiceAssetId) {
+      payload.voiceId = ctx.voiceAssetId;
+    }
   }
-  if (ctx?.refImageUrls?.length) {
-    const existing = (payload.refImageUrls as string[] | undefined) ?? [];
-    payload.refImageUrls = [...existing, ...ctx.refImageUrls];
-  }
-  if (type === "VIDEO" && ctx?.firstFrameAssetId && !payload.firstFrameUrl) {
-    payload.firstFrameUrl = assetUrl(ctx.firstFrameAssetId);
-  }
-  if (type === "AUDIO" && ctx?.voiceAssetId) {
-    payload.voiceId = ctx.voiceAssetId;
-  }
+
+  if (!modelId) throw new Error("节点未选择模型");
 
   const res = await fetch("/api/generate", {
     method: "POST",
@@ -158,31 +445,6 @@ export async function runNodeGeneration(
   if (!res.ok) throw new Error(dd.error || "提交失败");
   const job = await pollJob(dd.job.id, { timeoutMs: 10 * 60 * 1000 });
   return { assetId: job.result?.assetId, text: job.result?.text };
-}
-
-// 收集某节点的「直接上游产物」，供自动拓扑生成该节点前注入上下文。
-export function collectDirectUpstream(
-  nodeId: string,
-  nodes: CanvasRFNode[],
-  edges: CanvasRFEdge[],
-): { text: string[]; refImageUrls: string[]; firstFrameAssetId?: string; voiceAssetId?: string } {
-  const byId = new Map(nodes.map((n) => [n.id, n]));
-  const text: string[] = [];
-  const refImageUrls: string[] = [];
-  let firstFrameAssetId: string | undefined;
-  let voiceAssetId: string | undefined;
-  for (const e of edges) {
-    if (e.target !== nodeId) continue;
-    const src = byId.get(e.source);
-    if (!src) continue;
-    const product = resolveNodeProduct(src);
-    const port = e.data?.targetPort ?? e.targetHandle ?? "prompt";
-    if (product.kind === "text" && product.text) text.push(product.text);
-    else if (port === "ref" && product.assetId) refImageUrls.push(assetUrl(product.assetId));
-    else if (port === "firstFrame" && product.assetId) firstFrameAssetId = product.assetId;
-    else if (port === "voice" && product.assetId) voiceAssetId = product.assetId;
-  }
-  return { text, refImageUrls, firstFrameAssetId, voiceAssetId };
 }
 
 // 节点当前可用产物
@@ -228,13 +490,9 @@ export function upstreamOrder(targetId: string, nodes: CanvasRFNode[], edges: Ca
   return order.filter((n) => n.id !== targetId);
 }
 
-// 上游产物（带目标端口）
-export type UpstreamProduct = { port: string; kind: string; text?: string; assetId?: string };
-
 export function nodeHasResult(node: CanvasRFNode): boolean {
   const d = node.data;
   if (d.type === "TEXT") {
-    // 手写提示词即可视为「有结果」，避免自动拓扑把手动文本节点重新生成/因未选模型而中断
     return (typeof d.resultText === "string" && d.resultText.length > 0)
       || (typeof d.prompt === "string" && d.prompt.length > 0);
   }

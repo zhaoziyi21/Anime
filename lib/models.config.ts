@@ -25,6 +25,11 @@ export type ModelDef = {
   apiModel?: string;
   // 视频模型支持的清晰度（省略则默认全部 480p/720p/1080p）
   videoResolutions?: ("480p" | "720p" | "1080p")[];
+  // 是否支持参考视频 / 参考音频（全模态参考生视频，目前仅 Seedance 2.0 系列）
+  supportsReferenceVideo?: boolean;
+  supportsReferenceAudio?: boolean;
+  // 文本模型是否支持多模态「看图」（图片作为消息内容发送给模型）
+  supportsVision?: boolean;
 };
 
 export const MODELS: ModelDef[] = [
@@ -36,8 +41,8 @@ export const MODELS: ModelDef[] = [
   { id: "mock-vision", name: "视觉测试", vendor: "内置", capability: "vision", strong: "测试（图反推）", pricing: { vision: { perImageCents: 1 } }, mock: true },
 
   // ---- 文本 ----
-  { id: "deepseek-chat", name: "deepseek-chat", vendor: "深度求索", capability: "text", strong: "通用对话", pricing: { text: { perKTokenCents: 200 } } },
-  { id: "deepseek-reasoner", name: "deepseek-reasoner", vendor: "深度求索", capability: "text", strong: "深度推理", pricing: { text: { perKTokenCents: 800 } } },
+  { id: "deepseek-flash", name: "deepseek-flash", vendor: "深度求索", capability: "text", strong: "通用对话 / 看图（非思考）", pricing: { text: { perKTokenCents: 200 } }, supportsVision: true },
+  { id: "deepseek-v4-pro", name: "deepseek-v4-pro", vendor: "深度求索", capability: "text", strong: "旗舰推理（非思考）", pricing: { text: { perKTokenCents: 800 } } },
   { id: "qwen3-max", name: "qwen3-max", vendor: "阿里云百炼", capability: "text", strong: "通用对话（旗舰）", pricing: { text: { perKTokenCents: 500 } } },
   { id: "qwen3-plus", name: "qwen3-plus", vendor: "阿里云百炼", capability: "text", strong: "通用对话（均衡）", pricing: { text: { perKTokenCents: 200 } } },
   { id: "qwen3-flash", name: "qwen3-flash", vendor: "阿里云百炼", capability: "text", strong: "通用对话（极速）", pricing: { text: { perKTokenCents: 100 } } },
@@ -62,9 +67,9 @@ export const MODELS: ModelDef[] = [
   // ---- 视频 ----
   { id: "kling-4.0", name: "Kling 4.0", vendor: "快手可灵", capability: "video", strong: "文生/图生/首尾帧", pricing: { video: { perSecondCents: 60 } }, maxVideoSeconds: 10 },
   { id: "kling-4.0-flash", name: "Kling 4.0 Flash", vendor: "快手可灵", capability: "video", strong: "快速生成", pricing: { video: { perSecondCents: 30 } }, maxVideoSeconds: 10 },
-  { id: "seedance-2.0", name: "Doubao-Seedance-2.0", vendor: "火山引擎", capability: "video", strong: "文生/图生", pricing: { video: { perSecondCents: 50 } }, maxVideoSeconds: 10, apiModel: "doubao-seedance-2-0-260128", videoResolutions: ["480p", "720p", "1080p"] },
-  { id: "seedance-2.0-fast", name: "Doubao-Seedance-2.0-fast", vendor: "火山引擎", capability: "video", strong: "快速生成", pricing: { video: { perSecondCents: 30 } }, maxVideoSeconds: 10, apiModel: "doubao-seedance-2-0-fast-260128", videoResolutions: ["480p", "720p"] },
-  { id: "seedance-2.0-mini", name: "Doubao-Seedance-2.0-mini", vendor: "火山引擎", capability: "video", strong: "快速生成（轻量）", pricing: { video: { perSecondCents: 20 } }, maxVideoSeconds: 10, apiModel: "doubao-seedance-2-0-mini-260615", videoResolutions: ["480p", "720p"] },
+  { id: "seedance-2.0", name: "Doubao-Seedance-2.0", vendor: "火山引擎", capability: "video", strong: "文生/图生/参考生视频", pricing: { video: { perSecondCents: 50 } }, maxVideoSeconds: 10, apiModel: "doubao-seedance-2-0-260128", videoResolutions: ["480p", "720p", "1080p"], supportsReferenceVideo: true, supportsReferenceAudio: true },
+  { id: "seedance-2.0-fast", name: "Doubao-Seedance-2.0-fast", vendor: "火山引擎", capability: "video", strong: "快速生成", pricing: { video: { perSecondCents: 30 } }, maxVideoSeconds: 10, apiModel: "doubao-seedance-2-0-fast-260128", videoResolutions: ["480p", "720p"], supportsReferenceVideo: true, supportsReferenceAudio: true },
+  { id: "seedance-2.0-mini", name: "Doubao-Seedance-2.0-mini", vendor: "火山引擎", capability: "video", strong: "快速生成（轻量）", pricing: { video: { perSecondCents: 20 } }, maxVideoSeconds: 10, apiModel: "doubao-seedance-2-0-mini-260615", videoResolutions: ["480p", "720p"], supportsReferenceVideo: true, supportsReferenceAudio: true },
   { id: "minimax-video-h3", name: "minimax-video-h3", vendor: "MiniMax", capability: "video", strong: "首尾帧/运镜", pricing: { video: { perSecondCents: 40 } }, maxVideoSeconds: 10 },
   { id: "minimax-video-h3-max", name: "minimax-video-h3-max", vendor: "MiniMax", capability: "video", strong: "首尾帧/运镜（高精）", pricing: { video: { perSecondCents: 50 } }, maxVideoSeconds: 10 },
   { id: "minimax-video-v2.3", name: "minimax-video-v2.3", vendor: "MiniMax", capability: "video", strong: "文生/图生", pricing: { video: { perSecondCents: 35 } }, maxVideoSeconds: 10 },
@@ -81,10 +86,10 @@ export const MODELS: ModelDef[] = [
   { id: "music-3.0", name: "music-3.0", vendor: "MiniMax", capability: "audio", strong: "音乐配乐", pricing: { audio: { perKCharCents: 50 } } },
 
   // ---- AI 中转网关（OpenAI 兼容，一个 key 聚合多厂商；模型 ID 以网关 /v1/models 为准）----
-  { id: "gpt-6-sol", name: "gpt-6-sol", vendor: "AI中转", capability: "text", strong: "通用对话", pricing: { text: { perKTokenCents: 300 } }, gateway: true },
-  { id: "DeepSeek-V4-Pro", name: "DeepSeek-V4-Pro", vendor: "AI中转", capability: "text", strong: "深度推理", pricing: { text: { perKTokenCents: 400 } }, gateway: true },
-  { id: "qwen3.8-max", name: "qwen3.8-max", vendor: "AI中转", capability: "text", strong: "通用对话", pricing: { text: { perKTokenCents: 300 } }, gateway: true },
-  { id: "grok-4.6", name: "grok-4.6", vendor: "AI中转", capability: "text", strong: "通用对话", pricing: { text: { perKTokenCents: 300 } }, gateway: true },
+  { id: "gpt-6-sol", name: "gpt-6-sol", vendor: "AI中转", capability: "text", strong: "通用对话 / 看图", pricing: { text: { perKTokenCents: 300 } }, gateway: true, supportsVision: true },
+  { id: "DeepSeek-V4-Pro", name: "DeepSeek-V4-Pro", vendor: "AI中转", capability: "text", strong: "深度推理 / 看图", pricing: { text: { perKTokenCents: 400 } }, gateway: true, supportsVision: true },
+  { id: "qwen3.8-max", name: "qwen3.8-max", vendor: "AI中转", capability: "text", strong: "通用对话 / 看图", pricing: { text: { perKTokenCents: 300 } }, gateway: true, supportsVision: true },
+  { id: "grok-4.6", name: "grok-4.6", vendor: "AI中转", capability: "text", strong: "通用对话 / 看图", pricing: { text: { perKTokenCents: 300 } }, gateway: true, supportsVision: true },
   { id: "gpt-image-2", name: "gpt-image-2", vendor: "AI中转", capability: "image", strong: "文生图", pricing: { image: { perImageCents: 60 } }, gateway: true },
   { id: "qwen-image-3.0", name: "qwen-image-3.0", vendor: "AI中转", capability: "image", strong: "文生图", pricing: { image: { perImageCents: 40 } }, gateway: true },
   { id: "qwen3-vl-plus", name: "qwen3-vl-plus", vendor: "AI中转", capability: "vision", strong: "视觉理解/图生文", pricing: { vision: { perImageCents: 30 } }, gateway: true },
