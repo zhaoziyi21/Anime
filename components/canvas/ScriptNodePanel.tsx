@@ -83,8 +83,8 @@ export function ScriptNodePanel({
   const [error, setError] = useState("");
   const [genProgress, setGenProgress] = useState<string>("");
   const [exporting, setExporting] = useState(false);
-  const [noSubtitle, setNoSubtitle] = useState(false);
-  const [exportRatio, setExportRatio] = useState("16:9");
+  const [noSubtitle, setNoSubtitle] = useState((node.data.noSubtitle as boolean) ?? false);
+  const [exportRatio, setExportRatio] = useState((node.data.exportRatio as string) ?? "16:9");
   const [exportAssetId, setExportAssetId] = useState<string | null>(null);
   const [zipAssetId, setZipAssetId] = useState<string | null>(null);
   const [exportError, setExportError] = useState("");
@@ -492,7 +492,10 @@ export function ScriptNodePanel({
       <div className="flex gap-3 border-b border-ink-200 p-3">
         <textarea
           value={script}
-          onChange={(e) => setScript(e.target.value)}
+          onChange={(e) => {
+            setScript(e.target.value);
+            onChange({ scriptText: e.target.value });
+          }}
           placeholder="剧本正文 / 一句话故事梗概 / 角色设定 + 描述"
           rows={4}
           className="flex-1 resize-none rounded-lg border border-ink-200 bg-ink-50 px-3 py-2 text-sm outline-none focus:border-brand"
@@ -500,7 +503,10 @@ export function ScriptNodePanel({
         <div className="flex w-56 flex-col gap-2">
           <select
             value={scriptModelId}
-            onChange={(e) => setScriptModelId(e.target.value)}
+            onChange={(e) => {
+              setScriptModelId(e.target.value);
+              onChange({ scriptModelId: e.target.value });
+            }}
             className="w-full rounded-lg border border-ink-200 bg-ink-50 px-3 py-2 text-sm outline-none"
           >
             <option value="">文本模型…</option>
@@ -540,9 +546,33 @@ export function ScriptNodePanel({
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-ink-200 px-4 py-2">
             <span className="text-xs text-ink-500">共 {shots.length} 镜</span>
             <div className="flex flex-wrap items-center gap-2">
-              <ModelSelect label="图片" value={imageModelId} onChange={setImageModelId} models={imageModels} />
-              <ModelSelect label="视频" value={videoModelId} onChange={setVideoModelId} models={videoModels} />
-              <ModelSelect label="音频" value={audioModelId} onChange={setAudioModelId} models={audioModels} />
+              <ModelSelect
+                label="图片"
+                value={imageModelId}
+                onChange={(v) => {
+                  setImageModelId(v);
+                  onChange({ imageModelId: v });
+                }}
+                models={imageModels}
+              />
+              <ModelSelect
+                label="视频"
+                value={videoModelId}
+                onChange={(v) => {
+                  setVideoModelId(v);
+                  onChange({ videoModelId: v });
+                }}
+                models={videoModels}
+              />
+              <ModelSelect
+                label="音频"
+                value={audioModelId}
+                onChange={(v) => {
+                  setAudioModelId(v);
+                  onChange({ audioModelId: v });
+                }}
+                models={audioModels}
+              />
               <button
                 onClick={generateAll}
                 disabled={!!genProgress}
@@ -552,7 +582,10 @@ export function ScriptNodePanel({
               </button>
               <select
                 value={exportRatio}
-                onChange={(e) => setExportRatio(e.target.value)}
+                onChange={(e) => {
+                  setExportRatio(e.target.value);
+                  onChange({ exportRatio: e.target.value });
+                }}
                 className="rounded-lg border border-ink-200 bg-ink-50 px-2 py-1.5 text-xs outline-none"
                 title="导出画幅"
               >
@@ -563,7 +596,14 @@ export function ScriptNodePanel({
                 ))}
               </select>
               <label className="flex items-center gap-1 text-xs text-ink-500">
-                <input type="checkbox" checked={noSubtitle} onChange={(e) => setNoSubtitle(e.target.checked)} />
+                <input
+                  type="checkbox"
+                  checked={noSubtitle}
+                  onChange={(e) => {
+                    setNoSubtitle(e.target.checked);
+                    onChange({ noSubtitle: e.target.checked });
+                  }}
+                />
                 去掉字幕
               </label>
               <button

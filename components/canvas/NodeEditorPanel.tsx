@@ -117,7 +117,7 @@ export function NodeEditorPanel({
   const [visionModelId, setVisionModelId] = useState("");
   const [busyReverse, setBusyReverse] = useState(false);
   const [results, setResults] = useState<NodeResult[]>((node.data.results as NodeResult[]) ?? []);
-  const [modifyBaseId, setModifyBaseId] = useState("");
+  const [modifyBaseId, setModifyBaseId] = useState((node.data.modifyBaseId as string) ?? "");
   const [showMention, setShowMention] = useState(false);
   const [mentions, setMentions] = useState<RefItem[]>([]);
   const [mentionFilter, setMentionFilter] = useState("");
@@ -134,25 +134,34 @@ export function NodeEditorPanel({
   const mentionListRef = useRef<HTMLDivElement | null>(null); // 下拉框本体（Portal）
   const [mentionPos, setMentionPos] = useState<{ left: number; top: number; width: number } | null>(null);
 
-  // 高级选项
-  const [imgRatio, setImgRatio] = useState("1:1");
-  const [imgQuality, setImgQuality] = useState<ImageQuality>("standard");
-  const [imgCount, setImgCount] = useState(1);
-  const [videoRatio, setVideoRatio] = useState("16:9");
-  const [videoRes, setVideoRes] = useState<"480p" | "720p" | "1080p">("720p");
-  const [videoDur, setVideoDur] = useState(5);
-  const [videoCamera, setVideoCamera] = useState("");
-  const [audioMode, setAudioMode] = useState<"tts" | "voice" | "music">("tts");
-  const [audioLang, setAudioLang] = useState("中文");
-  const [audioRate, setAudioRate] = useState(16000);
-  const [audioFormat, setAudioFormat] = useState<"wav" | "mp3" | "ogg_opus">("mp3");
+  // 高级选项（直接从 node.data 初始化，避免首帧闪烁，也避免默认值覆盖已存值）
+  const [imgRatio, setImgRatio] = useState((node.data.imgRatio as string) ?? "1:1");
+  const [imgQuality, setImgQuality] = useState<ImageQuality>(
+    (node.data.imgQuality as ImageQuality) ?? "standard",
+  );
+  const [imgCount, setImgCount] = useState((node.data.imgCount as number) ?? 1);
+  const [videoRatio, setVideoRatio] = useState((node.data.videoRatio as string) ?? "16:9");
+  const [videoRes, setVideoRes] = useState<"480p" | "720p" | "1080p">(
+    (node.data.videoRes as "480p" | "720p" | "1080p") ?? "720p",
+  );
+  const [videoDur, setVideoDur] = useState((node.data.videoDur as number) ?? 5);
+  const [videoCamera, setVideoCamera] = useState((node.data.videoCamera as string) ?? "");
+  const [audioMode, setAudioMode] = useState<"tts" | "voice" | "music">(
+    (node.data.audioMode as "tts" | "voice" | "music") ?? "tts",
+  );
+  const [audioLang, setAudioLang] = useState((node.data.audioLang as string) ?? "中文");
+  const [audioRate, setAudioRate] = useState((node.data.audioRate as number) ?? 16000);
+  const [audioFormat, setAudioFormat] = useState<"wav" | "mp3" | "ogg_opus">(
+    (node.data.audioFormat as "wav" | "mp3" | "ogg_opus") ?? "mp3",
+  );
 
-  // 一致性绑定（图片/视频）
+  // 一致性绑定（图片/视频）：直接从 node.data 初始化
   const [cards, setCards] = useState<Record<string, { id: string; name: string }[]>>({});
-  const [bindRole, setBindRole] = useState<string[]>([]);
-  const [bindScene, setBindScene] = useState<string[]>([]);
-  const [bindItem, setBindItem] = useState<string[]>([]);
-  const [bindStyle, setBindStyle] = useState("");
+  const savedBindings = node.data.bindings as Record<string, unknown> | undefined;
+  const [bindRole, setBindRole] = useState<string[]>((savedBindings?.roleCardIds as string[] | undefined) ?? []);
+  const [bindScene, setBindScene] = useState<string[]>((savedBindings?.sceneCardIds as string[] | undefined) ?? []);
+  const [bindItem, setBindItem] = useState<string[]>((savedBindings?.itemCardIds as string[] | undefined) ?? []);
+  const [bindStyle, setBindStyle] = useState((savedBindings?.styleCardId as string | undefined) ?? "");
   // 首尾帧/参考模式冲突弹窗
   const [conflictDialog, setConflictDialog] = useState<{ onFirst: () => void; onReference: () => void } | null>(null);
 

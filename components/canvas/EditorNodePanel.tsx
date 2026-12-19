@@ -275,8 +275,8 @@ export function EditorNodePanel({
   const [label, setLabel] = useState<string>((node.data.label as string) ?? "");
   const [assets, setAssets] = useState<Asset[]>([]);
   const [exporting, setExporting] = useState(false);
-  const [noSubtitle, setNoSubtitle] = useState(false);
-  const [exportRatio, setExportRatio] = useState("16:9");
+  const [noSubtitle, setNoSubtitle] = useState((node.data.noSubtitle as boolean) ?? false);
+  const [exportRatio, setExportRatio] = useState((node.data.exportRatio as string) ?? "16:9");
   const [exportAssetId, setExportAssetId] = useState<string | null>(null);
   const [zipAssetId, setZipAssetId] = useState<string | null>(null);
   const [error, setError] = useState("");
@@ -1447,7 +1447,10 @@ export function EditorNodePanel({
             <>
               <select
                 value={exportRatio}
-                onChange={(e) => setExportRatio(e.target.value)}
+                onChange={(e) => {
+                  setExportRatio(e.target.value);
+                  onChange({ exportRatio: e.target.value });
+                }}
                 className="rounded border border-ink-200 bg-ink-50 px-2 py-1 text-xs"
                 title="导出画幅"
               >
@@ -1458,7 +1461,14 @@ export function EditorNodePanel({
                 ))}
               </select>
               <label className="flex items-center gap-1 text-xs text-ink-500">
-                <input type="checkbox" checked={noSubtitle} onChange={(e) => setNoSubtitle(e.target.checked)} />
+                <input
+                  type="checkbox"
+                  checked={noSubtitle}
+                  onChange={(e) => {
+                    setNoSubtitle(e.target.checked);
+                    onChange({ noSubtitle: e.target.checked });
+                  }}
+                />
                 去掉字幕
               </label>
               <button

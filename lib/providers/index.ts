@@ -1,6 +1,6 @@
 import { getModel } from "@/lib/models.config";
-import type { JobType, Payload, GenerationResult, TextPayload } from "./types";
-import { assetDataUrl } from "./assets";
+import type { JobType, Payload, GenerationResult, TextPayload, ImagePayload, VideoPayload } from "./types";
+import { assetDataUrl, resolveImageDataUrls, resolveImageUrl } from "./assets";
 import { mockText, mockImage, mockVideo, mockAudio, mockVision } from "./mock";
 import { deepseekText } from "./deepseek";
 import { qwenText, qwenImage, qwenVideo, qwenAudio } from "./qwen";
@@ -37,6 +37,21 @@ export async function runProvider(
     if (tp.imageIds?.length) {
       tp.imageUrls = await Promise.all(tp.imageIds.map((id) => assetDataUrl(id)));
     }
+  }
+
+  // 图片参考图：本地资产（ID / /api/files/<id> / localhost 地址）统一解析为 data URL，
+  // 避免把内网/鉴权地址原样传给外部生图 API 导致下载失败；在 mock/gateway 分发前处理以覆盖全部 provider。
+  if (type === "IMAGE") {
+    const ip = payload as ImagePayload;
+    ip.refImageUrls = await resolveImageDataUrls(ip.refImageIds, ip.refImageUrls);
+  }
+
+  // 视频首尾帧：本地资产统一解析为 data URL（Seedance 内部同样会解析，这里统一处理无害；
+  // qwen/kling/minimax/vidu 直接使用 firstFrameUrl，若不解析会把 localhost 地址传给厂商）。
+  if (type === "VIDEO") {
+    const vp = payload as VideoPayload;
+    vp.firstFrameUrl = (await resolveImageUrl(vp.firstFrameId, vp.firstFrameUrl)) ?? undefined;
+    vp.lastFrameUrl = (await resolveImageUrl(vp.lastFrameId, vp.lastFrameUrl)) ?? undefined;
   }
 
   if (model?.mock) return runMock(type, payload);

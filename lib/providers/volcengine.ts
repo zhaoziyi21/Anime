@@ -9,6 +9,7 @@ import type {
 } from "./types";
 import { httpJson, pollUntil, downloadBuffer, extFromMime } from "./http";
 import { openaiText } from "./openai";
+import { assetDataUrlNormalized } from "./assets";
 import { db } from "@/lib/db";
 import { absPath } from "@/lib/storage";
 
@@ -144,11 +145,11 @@ async function uploadArkFile(assetId: string): Promise<string> {
 
 // 图片输入：优先 ID（本地 → base64）；URL 支持 data: 与 /api/files/<id>；其它视为公网 URL
 async function imageInput(id: string | undefined, url: string | undefined): Promise<string | null> {
-  if (id) return assetDataUrl(id);
+  if (id) return assetDataUrlNormalized(id);
   if (!url) return null;
   if (url.startsWith("data:")) return url;
   const m = url.match(/\/api\/files\/([A-Za-z0-9_-]+)/);
-  if (m) return assetDataUrl(m[1]);
+  if (m) return assetDataUrlNormalized(m[1]);
   return url;
 }
 
@@ -177,7 +178,7 @@ export async function volcengineVideo(
   const lastFrame = await imageInput(lastId, p.lastFrameUrl);
   if (lastFrame) content.push({ type: "image_url", role: "last_frame", image_url: { url: lastFrame } });
   for (const id of refImages) {
-    content.push({ type: "image_url", role: "reference_image", image_url: { url: await assetDataUrl(id) } });
+    content.push({ type: "image_url", role: "reference_image", image_url: { url: await assetDataUrlNormalized(id) } });
   }
   for (const id of refVideos) {
     content.push({ type: "video_url", role: "reference_video", video_url: { url: await uploadArkFile(id) } });
