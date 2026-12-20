@@ -277,6 +277,7 @@ export function EditorNodePanel({
   const [exporting, setExporting] = useState(false);
   const [noSubtitle, setNoSubtitle] = useState((node.data.noSubtitle as boolean) ?? false);
   const [exportRatio, setExportRatio] = useState((node.data.exportRatio as string) ?? "16:9");
+  const [exportName, setExportName] = useState((node.data.exportName as string) ?? "");
   const [exportAssetId, setExportAssetId] = useState<string | null>(null);
   const [zipAssetId, setZipAssetId] = useState<string | null>(null);
   const [error, setError] = useState("");
@@ -1348,7 +1349,7 @@ export function EditorNodePanel({
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          title: (node.data.label as string) || "成片",
+          title: exportName.trim() || (node.data.label as string) || "成片",
           ...(EXPORT_RATIOS[exportRatio] ?? EXPORT_RATIOS["16:9"]),
           clips: exportClips.map((c) => ({
             kind: c.kind,
@@ -1471,6 +1472,17 @@ export function EditorNodePanel({
                 />
                 去掉字幕
               </label>
+              <input
+                value={exportName}
+                onChange={(e) => {
+                  setExportName(e.target.value);
+                  onChange({ exportName: e.target.value });
+                }}
+                placeholder="导出名称（可选）"
+                maxLength={64}
+                title="自定义导出文件名"
+                className="w-32 rounded-lg border border-ink-200 bg-ink-50 px-2 py-1.5 text-xs outline-none focus:border-brand"
+              />
               <button
                 onClick={doExport}
                 disabled={exporting || !clips.length}
