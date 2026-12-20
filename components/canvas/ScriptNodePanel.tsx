@@ -1,11 +1,12 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { X, Wand2, RefreshCw, Loader2, Trash2, Play, Download, Film, Clapperboard, AudioLines } from "lucide-react";
+import { X, Wand2, RefreshCw, Loader2, Trash2, Play, Download, Film, Clapperboard, AudioLines, Maximize2, FolderPlus } from "lucide-react";
 import type { CanvasRFNode } from "@/lib/canvasTypes";
 import {
   normalizeShots,
   storyboardPrompt,
+  storyboardRetryPrompt,
   synthesizePrompt,
   isPromptDirty,
   markPromptSynced,
@@ -13,11 +14,26 @@ import {
   textToLines,
   SHOT_SIZES,
   CAMERA_MOVES,
+  extractShotCount,
+  matchMentionedNames,
   type Shot,
+  type ScriptRef,
 } from "@/lib/storyboard";
+import { MediaLightbox, type MediaPreviewItem } from "@/components/MediaLightbox";
 
 type Model = { id: string; name: string; capability: string; mock?: boolean };
 type Stage = "image" | "video" | "audio";
+
+// 可放大编辑的分镜字段（文本类编辑框）
+type ShotTextField = "sceneDesc" | "lighting" | "lines" | "sfx" | "finalPrompt";
+const SHOT_FIELD_TITLES: Record<ShotTextField, string> = {
+  sceneDesc: "画面描述",
+  lighting: "光影氛围",
+  lines: "对白·旁白",
+  sfx: "音效",
+  finalPrompt: "最终提示词",
+};
+type ZoomTarget = { kind: "script" } | { kind: "shot"; index: number; field: ShotTextField };
 
 const EXPORT_RATIOS: Record<string, { width: number; height: number }> = {
   "16:9": { width: 1280, height: 720 },
@@ -51,15 +67,30 @@ function assetUrl(assetId: string): string {
 
 export function ScriptNodePanel({
   node,
+  nodes,
   onClose,
   onChange,
+  onSyncChildResult,
   onSpawnChains,
   onDelete,
 }: {
   node: CanvasRFNode;
+  nodes: CanvasRFNode[];
   onClose: () => void;
   onChange: (patch: Record<string, unknown>) => void;
-  onSpawnChains: (shots: { index: number; prompt: string; duration: number; linesText: string }[]) => void;
+  onSyncChildResult: (childId: string, assetId: string) => void;
+  onSpawnChains: (
+    shots: {
+      index: number;
+      prompt: string;
+      duration: number;
+      linesText: string;
+      imageAssetId?: string;
+      videoAssetId?: string;
+      audioAssetId?: string;
+    }[],
+    refs: ScriptRef[],
+  ) => void;
   onDelete: () => void;
 }) {
   const [script, setScript] = useState<string>((node.data.scriptText as string) ?? "");
@@ -71,6 +102,10 @@ export function ScriptNodePanel({
   const [videoModelId, setVideoModelId] = useState<string>((node.data.videoModelId as string) ?? "");
   const [audioModelId, setAudioModelId] = useState<string>((node.data.audioModelId as string) ?? "");
   const [models, setModels] = useState<Model[]>([]);
+  const [assets, setAssets] = useState<{ id: string; name: string; kind: string }[]>([]);
+  const [preview, setPreview] = useState<MediaPreviewItem | null>(null);
+  const [savedAssets, setSavedAssets] = useState<Record<string, boolean>>({});
+  const [saveMsg, setSaveMsg] = useState("");
 
   // 一致性绑定（同批卡贯穿所有镜头）
   const [bindCards, setBindCards] = useState<Record<string, { id: string; name: string }[]>>({});
@@ -89,11 +124,19 @@ export function ScriptNodePanel({
   const [zipAssetId, setZipAssetId] = useState<string | null>(null);
   const [exportError, setExportError] = useState("");
   const [syncingIdx, setSyncingIdx] = useState<number | null>(null);
+  const [zoomTarget, setZoomTarget] = useState<ZoomTarget | null>(null);
 
   useEffect(() => {
     fetch("/api/models")
       .then((r) => r.json())
       .then((d) => setModels(d.models ?? []));
+  }, []);
+
+  useEffect(() => {
+    fetch("/api/assets")
+      .then((r) => r.json())
+      .then((d) => setAssets((d.assets ?? []).filter((a: any) => a.kind === "IMAGE")))
+      .catch(() => {});
   }, []);
 
   useEffect(() => {
@@ -146,6 +189,82 @@ export function ScriptNodePanel({
     styleCardId: bindStyle || undefined,
   });
 
+  // 解析剧本里的 @引用：同时匹配画布图片节点（label）与资产库图片（name），得到可作参考图的 assetId
+  function resolveScriptRefs(): ScriptRef[] {
+    const nodeByName = new Map<string, CanvasRFNode>();
+    for (const n of nodes) {
+      if (n.data.type !== "IMAGE") continue;
+      const name = n.data.label as string | undefined;
+      if (name) nodeByName.set(name, n);
+    }
+    const assetByName = new Map<string, { id: string; name: string; kind: string }>();
+    for (const a of assets) if (a.kind === "IMAGE") assetByName.set(a.name, a);
+
+    const mentioned = matchMentionedNames(script, [...nodeByName.keys(), ...assetByName.keys()]);
+    const out: ScriptRef[] = [];
+    for (const name of mentioned) {
+      const n = nodeByName.get(name);
+      if (n) {
+        const assetId = (n.data.resultAssetId as string) || (n.data.assetId as string) || "";
+        if (!assetId) continue;
+        out.push({ id: n.id, name, kind: "IMAGE", type: "node", assetId });
+      } else {
+        const a = assetByName.get(name);
+        if (a) out.push({ id: a.id, name, kind: "IMAGE", type: "asset", assetId: a.id });
+      }
+    }
+    return out;
+  }
+
+  // 重新生成分镜时按镜号保留已生成的资产，避免覆盖丢失
+  function mergeGeneratedAssets(next: Shot[], prev: Shot[]): Shot[] {
+    return next.map((s, i) => {
+      const p = prev[i];
+      if (!p) return s;
+      return {
+        ...s,
+        imageAssetId: p.imageAssetId ?? undefined,
+        videoAssetId: p.videoAssetId ?? undefined,
+        audioAssetId: p.audioAssetId ?? undefined,
+        status: p.imageAssetId || p.videoAssetId ? ("done" as const) : s.status,
+      };
+    });
+  }
+
+  // 镜号 → 子节点 id（spawnShotChains 写入脚本节点 data）
+  function childNodeId(kind: "image" | "video" | "audio", shotIndex: number): string | undefined {
+    const map = node.data.shotNodeMap as
+      | Record<string, { imageId?: string; videoId?: string; audioId?: string }>
+      | undefined;
+    const entry = map?.[String(shotIndex)];
+    if (!entry) return undefined;
+    return kind === "image" ? entry.imageId : kind === "video" ? entry.videoId : entry.audioId;
+  }
+
+  function syncShotResult(shotIndex: number, kind: "image" | "video" | "audio", assetId: string | undefined) {
+    if (!assetId) return;
+    const id = childNodeId(kind, shotIndex);
+    if (id) onSyncChildResult(id, assetId);
+  }
+
+  async function saveShotAsset(assetId: string | undefined) {
+    if (!assetId) return;
+    try {
+      const res = await fetch(`/api/assets/${assetId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ hidden: false }),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(d.error || "保存失败");
+      setSavedAssets((s) => ({ ...s, [assetId]: true }));
+      setSaveMsg("已保存到资产库");
+      window.setTimeout(() => setSaveMsg(""), 2000);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "保存失败");
+    }
+  }
+
   async function expandScript() {
     if (!script.trim()) {
       setError("请先输入一句话梗概");
@@ -197,43 +316,57 @@ export function ScriptNodePanel({
       setError("请选择文本模型");
       return;
     }
+    const shotCount = extractShotCount(script);
     setBusy(true);
     setError("");
     setGenProgress("生成分镜中…");
     try {
-      const res = await fetch("/api/generate", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          type: "TEXT",
-          modelId: scriptModelId,
-          payload: { prompt: storyboardPrompt(script), maxTokens: 4096, jsonMode: true },
-        }),
-      });
-      const d = await res.json();
-      if (!res.ok) throw new Error(d.error || "提交失败");
-      onChange({ activeJobId: d.job.id });
-      const job = await pollJob(d.job.id);
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(job.result?.text ?? "[]");
-      } catch {
-        throw new Error("模型未返回有效 JSON，请重试");
+      let norm = normalizeShots([]);
+      let promptText = storyboardPrompt(script, shotCount);
+      const MAX_TRIES = 3;
+      for (let attempt = 1; attempt <= MAX_TRIES; attempt++) {
+        if (attempt > 1) setGenProgress(`镜头数量不符，重试中（第 ${attempt} 次）…`);
+        const res = await fetch("/api/generate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            type: "TEXT",
+            modelId: scriptModelId,
+            payload: { prompt: promptText, maxTokens: 4096, jsonMode: true },
+          }),
+        });
+        const d = await res.json();
+        if (!res.ok) throw new Error(d.error || "提交失败");
+        onChange({ activeJobId: d.job.id });
+        const job = await pollJob(d.job.id);
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(job.result?.text ?? "[]");
+        } catch {
+          throw new Error("模型未返回有效 JSON，请重试");
+        }
+        norm = normalizeShots(parsed);
+        if (shotCount == null || norm.length === shotCount) break;
+        // 数量不符：不截断（避免丢剧情），改为带纠正提示重试
+        promptText = storyboardRetryPrompt(script, shotCount, norm.length);
       }
-      const norm = normalizeShots(parsed);
-      setShots(norm);
-      onChange({ scriptText: script, scriptModelId, shots: norm });
-      if (!node.data.shotChainsSpawned) {
-        onChange({ shotChainsSpawned: true });
-        onSpawnChains(
-          norm.map((s) => ({
-            index: s.index,
-            prompt: s.finalPrompt || synthesizePrompt(s),
-            duration: s.duration,
-            linesText: linesToText(s.lines).trim(),
-          })),
-        );
-      }
+      const merged = mergeGeneratedAssets(norm, shots);
+      setShots(merged);
+      shotsRef.current = merged; // 生成分镜后立即同步 ref，避免后续逐镜生图读到空数组
+      const refs = resolveScriptRefs();
+      onChange({ scriptText: script, scriptModelId, shots: merged });
+      onSpawnChains(
+        merged.map((s) => ({
+          index: s.index,
+          prompt: s.finalPrompt || synthesizePrompt(s),
+          duration: s.duration,
+          linesText: linesToText(s.lines).trim(),
+          imageAssetId: s.imageAssetId ?? undefined,
+          videoAssetId: s.videoAssetId ?? undefined,
+          audioAssetId: s.audioAssetId ?? undefined,
+        })),
+        refs,
+      );
       setGenProgress("");
     } catch (e) {
       setError(e instanceof Error ? e.message : "生成失败");
@@ -267,11 +400,45 @@ export function ScriptNodePanel({
     persist(next);
   }
 
+  // 放大编辑：读取/标题/占位/提交（脚本正文 + 分镜各文本字段）
+  function zoomValue(target: ZoomTarget): string {
+    if (target.kind === "script") return script;
+    const s = shots[target.index];
+    if (!s) return "";
+    if (target.field === "lines") return linesToText(s.lines);
+    return String(s[target.field] ?? "");
+  }
+
+  function zoomTitle(target: ZoomTarget): string {
+    if (target.kind === "script") return "编辑剧本";
+    const idx = shots[target.index]?.index ?? target.index + 1;
+    return `第 ${idx} 镜 · ${SHOT_FIELD_TITLES[target.field]}`;
+  }
+
+  function zoomPlaceholder(target: ZoomTarget): string {
+    if (target.kind === "script") return "剧本正文 / 一句话故事梗概 / 角色设定 + 描述";
+    return target.field === "lines" ? "旁白：…\n对白：…" : "";
+  }
+
+  function applyZoom(target: ZoomTarget, value: string) {
+    if (target.kind === "script") {
+      setScript(value);
+      onChange({ scriptText: value });
+      return;
+    }
+    if (target.field === "lines") {
+      updateField(target.index, "lines", textToLines(value));
+    } else {
+      updateField(target.index, target.field, value);
+    }
+  }
+
   async function generateShotImage(index: number): Promise<void> {
     if (!imageModelId) throw new Error("请先选择图片模型");
     const shot = shotsRef.current[index];
     if (!shot) return;
     const prompt = shot.finalPrompt || synthesizePrompt(shot);
+    const refImageIds = resolveScriptRefs().map((r) => r.assetId);
     setWorking({ index, stage: "image" });
     try {
       const res = await fetch("/api/generate", {
@@ -280,7 +447,13 @@ export function ScriptNodePanel({
         body: JSON.stringify({
           type: "IMAGE",
           modelId: imageModelId,
-          payload: { prompt, count: 1, width: 1024, height: 1024 },
+          payload: {
+            prompt,
+            count: 1,
+            width: 1024,
+            height: 1024,
+            ...(refImageIds.length ? { refImageIds } : {}),
+          },
           bindings: bindingsPayload(),
         }),
       });
@@ -290,6 +463,7 @@ export function ScriptNodePanel({
       const job = await pollJob(d.job.id);
       const assetId = job.result?.assetId;
       persist(shotsRef.current.map((s, i) => (i === index ? { ...s, imageAssetId: assetId, status: "done" as const } : s)));
+      syncShotResult(shot.index, "image", assetId);
     } finally {
       setWorking(null);
       onChange({ activeJobId: null });
@@ -319,6 +493,7 @@ export function ScriptNodePanel({
       const job = await pollJob(d.job.id);
       const assetId = job.result?.assetId;
       persist(shotsRef.current.map((s, i) => (i === index ? { ...s, videoAssetId: assetId } : s)));
+      syncShotResult(shot.index, "video", assetId);
     } finally {
       setWorking(null);
       onChange({ activeJobId: null });
@@ -348,6 +523,7 @@ export function ScriptNodePanel({
       const job = await pollJob(d.job.id);
       const assetId = job.result?.assetId;
       persist(shotsRef.current.map((s, i) => (i === index ? { ...s, audioAssetId: assetId } : s)));
+      syncShotResult(shot.index, "audio", assetId);
     } finally {
       setWorking(null);
       onChange({ activeJobId: null });
@@ -490,16 +666,26 @@ export function ScriptNodePanel({
       </div>
 
       <div className="flex gap-3 border-b border-ink-200 p-3">
-        <textarea
-          value={script}
-          onChange={(e) => {
-            setScript(e.target.value);
-            onChange({ scriptText: e.target.value });
-          }}
-          placeholder="剧本正文 / 一句话故事梗概 / 角色设定 + 描述"
-          rows={4}
-          className="flex-1 resize-none rounded-lg border border-ink-200 bg-ink-50 px-3 py-2 text-sm outline-none focus:border-brand"
-        />
+        <div className="group relative flex-1">
+          <textarea
+            value={script}
+            onChange={(e) => {
+              setScript(e.target.value);
+              onChange({ scriptText: e.target.value });
+            }}
+            placeholder="剧本正文 / 一句话故事梗概 / 角色设定 + 描述"
+            rows={4}
+            className="h-full w-full resize-none rounded-lg border border-ink-200 bg-ink-50 px-3 py-2 pr-8 text-sm outline-none focus:border-brand"
+          />
+          <button
+            type="button"
+            onClick={() => setZoomTarget({ kind: "script" })}
+            className="absolute right-1.5 top-1.5 rounded p-1 text-ink-400 transition hover:bg-ink-100 hover:text-brand"
+            title="放大编辑"
+          >
+            <Maximize2 className="h-3.5 w-3.5" />
+          </button>
+        </div>
         <div className="flex w-56 flex-col gap-2">
           <select
             value={scriptModelId}
@@ -544,7 +730,10 @@ export function ScriptNodePanel({
       {shots.length > 0 && (
         <>
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-ink-200 px-4 py-2">
-            <span className="text-xs text-ink-500">共 {shots.length} 镜</span>
+            <span className="text-xs text-ink-500">
+              共 {shots.length} 镜
+              {saveMsg && <span className="ml-2 text-emerald-600">{saveMsg}</span>}
+            </span>
             <div className="flex flex-wrap items-center gap-2">
               <ModelSelect
                 label="图片"
@@ -685,24 +874,64 @@ export function ScriptNodePanel({
                     <tr key={i} className="border-t border-ink-100 align-top">
                       <Td>
                         <span className="text-ink-400">{s.index}</span>
-                        <div className="mt-1 flex items-center gap-1">
+                        <div className="mt-1 flex flex-wrap items-center gap-1">
                           {s.imageAssetId && (
-                            // eslint-disable-next-line @next/next/no-img-element
-                            <img
-                              src={`/api/files/${s.imageAssetId}`}
-                              className="h-10 w-10 rounded object-cover"
-                              alt=""
+                            <button
+                              onClick={() =>
+                                setPreview({ kind: "IMAGE", assetId: s.imageAssetId as string, title: `第 ${s.index} 镜 · 图` })
+                              }
+                              title="放大查看"
+                            >
+                              {/* eslint-disable-next-line @next/next/no-img-element */}
+                              <img
+                                src={`/api/files/${s.imageAssetId}`}
+                                className="h-10 w-10 rounded object-cover"
+                                alt=""
+                              />
+                            </button>
+                          )}
+                          {s.imageAssetId && (
+                            <ShotSaveButton
+                              assetId={s.imageAssetId as string}
+                              saved={!!savedAssets[s.imageAssetId as string]}
+                              onSave={saveShotAsset}
                             />
                           )}
                           {s.videoAssetId && (
-                            <span title="已生成视频">
-                              <Clapperboard className="h-4 w-4 text-rose-500" />
-                            </span>
+                            <button
+                              onClick={() =>
+                                setPreview({ kind: "VIDEO", assetId: s.videoAssetId as string, title: `第 ${s.index} 镜 · 视频` })
+                              }
+                              className="text-rose-500"
+                              title="播放视频"
+                            >
+                              <Clapperboard className="h-4 w-4" />
+                            </button>
+                          )}
+                          {s.videoAssetId && (
+                            <ShotSaveButton
+                              assetId={s.videoAssetId as string}
+                              saved={!!savedAssets[s.videoAssetId as string]}
+                              onSave={saveShotAsset}
+                            />
                           )}
                           {s.audioAssetId && (
-                            <span title="已生成配音">
-                              <AudioLines className="h-4 w-4 text-emerald-500" />
-                            </span>
+                            <button
+                              onClick={() =>
+                                setPreview({ kind: "AUDIO", assetId: s.audioAssetId as string, title: `第 ${s.index} 镜 · 配音` })
+                              }
+                              className="text-emerald-500"
+                              title="播放配音"
+                            >
+                              <AudioLines className="h-4 w-4" />
+                            </button>
+                          )}
+                          {s.audioAssetId && (
+                            <ShotSaveButton
+                              assetId={s.audioAssetId as string}
+                              saved={!!savedAssets[s.audioAssetId as string]}
+                              onSave={saveShotAsset}
+                            />
                           )}
                         </div>
                       </Td>
@@ -717,12 +946,14 @@ export function ScriptNodePanel({
                         />
                       </Td>
                       <Td>
-                        <textarea
-                          value={s.sceneDesc}
-                          onChange={(e) => updateField(i, "sceneDesc", e.target.value)}
-                          rows={3}
-                          className="w-full resize-y rounded border border-ink-200 px-1.5 py-1"
-                        />
+                        <ZoomableField onZoom={() => setZoomTarget({ kind: "shot", index: i, field: "sceneDesc" })}>
+                          <textarea
+                            value={s.sceneDesc}
+                            onChange={(e) => updateField(i, "sceneDesc", e.target.value)}
+                            rows={3}
+                            className="w-full resize-y rounded border border-ink-200 px-1.5 py-1 pr-6"
+                          />
+                        </ZoomableField>
                       </Td>
                       <Td>
                         <select
@@ -739,28 +970,34 @@ export function ScriptNodePanel({
                         </select>
                       </Td>
                       <Td>
-                        <textarea
-                          value={s.lighting}
-                          onChange={(e) => updateField(i, "lighting", e.target.value)}
-                          rows={2}
-                          className="w-full resize-y rounded border border-ink-200 px-1.5 py-1"
-                        />
+                        <ZoomableField onZoom={() => setZoomTarget({ kind: "shot", index: i, field: "lighting" })}>
+                          <textarea
+                            value={s.lighting}
+                            onChange={(e) => updateField(i, "lighting", e.target.value)}
+                            rows={2}
+                            className="w-full resize-y rounded border border-ink-200 px-1.5 py-1 pr-6"
+                          />
+                        </ZoomableField>
                       </Td>
                       <Td>
-                        <textarea
-                          value={linesToText(s.lines)}
-                          onChange={(e) => updateField(i, "lines", textToLines(e.target.value))}
-                          rows={3}
-                          placeholder="旁白：…&#10;对白：…"
-                          className="w-full resize-y rounded border border-ink-200 px-1.5 py-1"
-                        />
+                        <ZoomableField onZoom={() => setZoomTarget({ kind: "shot", index: i, field: "lines" })}>
+                          <textarea
+                            value={linesToText(s.lines)}
+                            onChange={(e) => updateField(i, "lines", textToLines(e.target.value))}
+                            rows={3}
+                            placeholder="旁白：…&#10;对白：…"
+                            className="w-full resize-y rounded border border-ink-200 px-1.5 py-1 pr-6"
+                          />
+                        </ZoomableField>
                       </Td>
                       <Td>
-                        <input
-                          value={s.sfx}
-                          onChange={(e) => updateField(i, "sfx", e.target.value)}
-                          className="w-full rounded border border-ink-200 px-1 py-1"
-                        />
+                        <ZoomableField onZoom={() => setZoomTarget({ kind: "shot", index: i, field: "sfx" })}>
+                          <input
+                            value={s.sfx}
+                            onChange={(e) => updateField(i, "sfx", e.target.value)}
+                            className="w-full rounded border border-ink-200 px-1 py-1 pr-6"
+                          />
+                        </ZoomableField>
                       </Td>
                       <Td>
                         <select
@@ -778,12 +1015,17 @@ export function ScriptNodePanel({
                       </Td>
                       <Td>
                         <div className="flex gap-1">
-                          <textarea
-                            value={s.finalPrompt}
-                            onChange={(e) => updateField(i, "finalPrompt", e.target.value)}
-                            rows={3}
-                            className="flex-1 resize-y rounded border border-ink-200 px-1.5 py-1"
-                          />
+                          <ZoomableField
+                            className="flex-1"
+                            onZoom={() => setZoomTarget({ kind: "shot", index: i, field: "finalPrompt" })}
+                          >
+                            <textarea
+                              value={s.finalPrompt}
+                              onChange={(e) => updateField(i, "finalPrompt", e.target.value)}
+                              rows={3}
+                              className="w-full resize-y rounded border border-ink-200 px-1.5 py-1 pr-6"
+                            />
+                          </ZoomableField>
                           <button
                             onClick={() => resync(i)}
                             title="按分镜信息重新合成"
@@ -841,6 +1083,33 @@ export function ScriptNodePanel({
           </div>
         </>
       )}
+
+      {zoomTarget && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
+          onClick={() => setZoomTarget(null)}
+        >
+          <div
+            className="flex h-[80vh] w-full max-w-3xl flex-col rounded-2xl bg-white p-4 shadow-soft"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="mb-2 flex items-center justify-between">
+              <span className="text-sm font-medium text-ink-800">{zoomTitle(zoomTarget)}</span>
+              <button onClick={() => setZoomTarget(null)} className="text-ink-400 hover:text-ink-700">
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+            <textarea
+              value={zoomValue(zoomTarget)}
+              onChange={(e) => applyZoom(zoomTarget, e.target.value)}
+              placeholder={zoomPlaceholder(zoomTarget)}
+              className="flex-1 resize-none rounded-lg border border-ink-200 bg-ink-50 px-3 py-2 text-sm outline-none focus:border-brand"
+            />
+          </div>
+        </div>
+      )}
+
+      {preview && <MediaLightbox item={preview} onClose={() => setPreview(null)} />}
     </div>
   );
 }
@@ -881,6 +1150,30 @@ function Th({ children, w }: { children: React.ReactNode; w?: string }) {
 }
 function Td({ children }: { children: React.ReactNode }) {
   return <td className="px-2 py-1.5">{children}</td>;
+}
+
+function ZoomableField({
+  onZoom,
+  className,
+  children,
+}: {
+  onZoom: () => void;
+  className?: string;
+  children: React.ReactNode;
+}) {
+  return (
+    <div className={`group relative ${className ?? ""}`}>
+      {children}
+      <button
+        type="button"
+        onClick={onZoom}
+        className="absolute right-1 top-1 rounded bg-white/80 p-0.5 text-ink-400 opacity-0 shadow-sm transition hover:bg-ink-100 hover:text-brand group-hover:opacity-100"
+        title="放大编辑"
+      >
+        <Maximize2 className="h-3 w-3" />
+      </button>
+    </div>
+  );
 }
 
 function BindChips({
@@ -940,5 +1233,32 @@ function BindStyleSelect({
         ))}
       </select>
     </label>
+  );
+}
+
+function ShotSaveButton({
+  assetId,
+  saved,
+  onSave,
+}: {
+  assetId: string;
+  saved: boolean;
+  onSave: (assetId: string) => void;
+}) {
+  if (saved) {
+    return <span className="text-[9px] text-emerald-600">已存</span>;
+  }
+  return (
+    <button
+      onClick={(e) => {
+        e.stopPropagation();
+        onSave(assetId);
+      }}
+      className="flex items-center gap-0.5 rounded px-1 py-0.5 text-[9px] text-emerald-600 hover:bg-emerald-50"
+      title="保存到资产库"
+    >
+      <FolderPlus className="h-3 w-3" />
+      存资产
+    </button>
   );
 }

@@ -47,6 +47,7 @@ import type { CanvasRFNode, CanvasRFEdge, NodeResult } from "@/lib/canvasTypes";
 import { NODE_TYPE_LABELS, type NodeType } from "@/lib/nodeTypes";
 import { NODE_INPUTS, OUTPUT_PORT_ID, isConnectable, defaultTargetPort } from "@/lib/nodePorts";
 import type { RefItem } from "@/lib/nodeGenerate";
+import type { ScriptRef } from "@/lib/storyboard";
 import { randomUUID } from "@/lib/uuid";
 import { NodeEditorPanel } from "./NodeEditorPanel";
 import { ScriptNodePanel } from "./ScriptNodePanel";
@@ -609,11 +610,38 @@ export function CanvasEditor({ canvasId }: { canvasId: string }) {
     setNodesAndRef(next);
   }
 
-  // 脚本节点生成分镜后：每个镜头自动新建「图片→视频→音频」节点链并连线，脚本节点也连编辑器 shots
-  function spawnShotChains(shots: { index: number; prompt: string; duration: number; linesText: string }[]) {
+  // 脚本节点生成分镜后：每个镜头自动新建「图片→视频→音频」节点链并连线，脚本节点也连编辑器 shots。
+  // refs：剧本里 @引用 的示例图（节点/资产），每个镜头全部带上（一致性）；并记录「镜号→子节点 id」映射供回写结果。
+  // 每次调用都会先删除上一次生成的子节点再重建，保证画布上的镜头链数量始终与最新分镜一致。
+  function spawnShotChains(
+    shots: {
+      index: number;
+      prompt: string;
+      duration: number;
+      linesText: string;
+      imageAssetId?: string;
+      videoAssetId?: string;
+      audioAssetId?: string;
+    }[],
+    refs: ScriptRef[] = [],
+  ) {
     const scriptNode = nodesRef.current.find((n) => n.id === selectedId);
     if (!scriptNode) return;
     const editor = nodesRef.current.find((n) => n.data.type === "EDITOR");
+
+    // 清理上一次生成留下的子节点（数量变化时不再残留旧镜头链）
+    const oldMap = (scriptNode.data.shotNodeMap as
+      | Record<string, { imageId?: string; videoId?: string; audioId?: string }>
+      | undefined) ?? {};
+    const oldIds = new Set<string>();
+    for (const entry of Object.values(oldMap)) {
+      if (entry.imageId) oldIds.add(entry.imageId);
+      if (entry.videoId) oldIds.add(entry.videoId);
+      if (entry.audioId) oldIds.add(entry.audioId);
+    }
+    const baseNodes = nodesRef.current.filter((n) => !oldIds.has(n.id));
+    const baseEdges = edgesRef.current.filter((e) => !oldIds.has(e.source) && !oldIds.has(e.target));
+
     const newNodes: CanvasRFNode[] = [];
     const newEdges: CanvasRFEdge[] = [];
     const baseX = scriptNode.position.x + 240;
@@ -631,6 +659,45 @@ export function CanvasEditor({ canvasId }: { canvasId: string }) {
       });
     };
 
+    // 物化 @素材（资产库里的图，尚未在画布上）为图片节点，并统一成「节点引用」供连线/refs 使用
+    const materialized: { id: string; name: string; kind: string; assetId: string }[] = [];
+    let assetCol = 0;
+    for (const r of refs) {
+      if (r.type === "node") {
+        materialized.push({ id: r.id, name: r.name, kind: r.kind, assetId: r.assetId });
+        continue;
+      }
+      // asset 引用：新建一个图片节点放进画布
+      const nid = randomUUID();
+      newNodes.push({
+        id: nid,
+        type: "base",
+        position: { x: scriptNode.position.x - 260, y: scriptNode.position.y + assetCol * 140 },
+        data: { type: "IMAGE" as NodeType, label: r.name, assetId: r.assetId },
+      });
+      assetCol += 1;
+      materialized.push({ id: nid, name: r.name, kind: r.kind, assetId: r.assetId });
+    }
+
+    const refItems: RefItem[] = materialized.map((r) => ({
+      id: r.id,
+      name: r.name,
+      kind: r.kind,
+      type: "node" as const,
+    }));
+
+    // 重建时把已生成的资产结果带上，避免重新生成分镜后丢失既有产物
+    const withResult = <T extends Record<string, unknown>>(
+      data: T,
+      assetId?: string,
+    ): T | (T & { resultAssetId: string; results: NodeResult[] }) => {
+      if (!assetId) return data;
+      const item: NodeResult = { id: randomUUID(), assetId, createdAt: Date.now() };
+      return { ...data, resultAssetId: assetId, results: [item] };
+    };
+
+    const shotNodeMap: Record<string, { imageId?: string; videoId?: string; audioId?: string }> = {};
+
     let col = 0;
     for (const shot of shots) {
       const x = baseX + col * 260;
@@ -641,24 +708,40 @@ export function CanvasEditor({ canvasId }: { canvasId: string }) {
         id: imgId,
         type: "base",
         position: { x, y: baseY },
-        data: { type: "IMAGE" as NodeType, label: imgLabel, prompt: shot.prompt },
+        data: withResult(
+          {
+            type: "IMAGE" as NodeType,
+            label: imgLabel,
+            prompt: shot.prompt,
+            ...(refItems.length ? { refs: refItems } : {}),
+          },
+          shot.imageAssetId,
+        ),
       });
+      // @引用 的示例图节点 → 本镜头图片节点：画实线保持一致
+      for (const r of materialized) {
+        addEdge(r.id, imgId, "input");
+      }
       const vidId = randomUUID();
       const vidLabel = `镜头${shot.index}·视频`;
       newNodes.push({
         id: vidId,
         type: "base",
         position: { x, y: baseY + 160 },
-        data: {
-          type: "VIDEO" as NodeType,
-          label: vidLabel,
-          prompt: `首帧：@${imgLabel} ${shot.prompt}`.trim(),
-          refs: [{ id: imgId, name: imgLabel, kind: "IMAGE", type: "node" }],
-          videoDur: Math.max(5, Math.min(shot.duration, 10)),
-        },
+        data: withResult(
+          {
+            type: "VIDEO" as NodeType,
+            label: vidLabel,
+            prompt: `首帧：@${imgLabel} ${shot.prompt}`.trim(),
+            refs: [{ id: imgId, name: imgLabel, kind: "IMAGE", type: "node" }, ...refItems],
+            videoDur: Math.max(5, Math.min(shot.duration, 10)),
+          },
+          shot.videoAssetId,
+        ),
       });
       addEdge(imgId, vidId, "input");
       if (editor) addEdge(vidId, editor.id, "video");
+      const entry: { imageId: string; videoId: string; audioId?: string } = { imageId: imgId, videoId: vidId };
       if (shot.linesText) {
         const audId = randomUUID();
         const audLabel = `镜头${shot.index}·配音`;
@@ -666,21 +749,31 @@ export function CanvasEditor({ canvasId }: { canvasId: string }) {
           id: audId,
           type: "base",
           position: { x, y: baseY + 320 },
-          data: { type: "AUDIO" as NodeType, label: audLabel, prompt: shot.linesText, audioMode: "tts" },
+          data: withResult(
+            { type: "AUDIO" as NodeType, label: audLabel, prompt: shot.linesText, audioMode: "tts" },
+            shot.audioAssetId,
+          ),
         });
         if (editor) addEdge(audId, editor.id, "voice");
+        entry.audioId = audId;
       }
+      shotNodeMap[String(shot.index)] = entry;
     }
 
     if (editor) {
-      const already = edgesRef.current.some(
+      const already = baseEdges.some(
         (e) => e.source === scriptNode.id && e.target === editor.id && e.data?.targetPort === "shots",
       );
       if (!already) addEdge(scriptNode.id, editor.id, "shots");
     }
 
-    const nextNodes = [...nodesRef.current, ...newNodes];
-    const nextEdges = [...edgesRef.current, ...newEdges];
+    const nextNodes = [
+      ...baseNodes.map((n) =>
+        n.id === scriptNode.id ? { ...n, data: { ...n.data, shotNodeMap } } : n,
+      ),
+      ...newNodes,
+    ];
+    const nextEdges = [...baseEdges, ...newEdges];
     setNodesAndRef(nextNodes);
     setEdgesAndRef(nextEdges);
     commit(nextNodes, nextEdges);
@@ -699,6 +792,18 @@ export function CanvasEditor({ canvasId }: { canvasId: string }) {
     const next = nodesRef.current.map((n) =>
       n.id === id ? { ...n, data: { ...n.data, ...patch } } : n,
     );
+    setNodesAndRef(next);
+    scheduleSave();
+  }
+
+  // 把脚本节点里逐镜生成的结果回写到对应子节点（resultAssetId + 结果历史）
+  function syncChildResult(childId: string, assetId: string) {
+    const next = nodesRef.current.map((n) => {
+      if (n.id !== childId) return n;
+      const results = (n.data.results as NodeResult[] | undefined) ?? [];
+      const item: NodeResult = { id: randomUUID(), assetId, createdAt: Date.now() };
+      return { ...n, data: { ...n.data, resultAssetId: assetId, results: [...results, item] } };
+    });
     setNodesAndRef(next);
     scheduleSave();
   }
@@ -1160,8 +1265,10 @@ export function CanvasEditor({ canvasId }: { canvasId: string }) {
           <ScriptNodePanel
             key={selectedNode.id}
             node={selectedNode}
+            nodes={nodes}
             onClose={() => setSelectedId(null)}
             onChange={(patch) => updateNodeData(selectedNode.id, patch)}
+            onSyncChildResult={syncChildResult}
             onSpawnChains={spawnShotChains}
             onDelete={() => deleteNode(selectedNode.id)}
           />

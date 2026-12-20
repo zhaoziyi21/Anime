@@ -2,6 +2,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { runFfmpeg } from "../ffmpeg";
+import { extractShotCount } from "../storyboard";
 import type {
   TextPayload,
   ImagePayload,
@@ -24,7 +25,7 @@ function sleep(ms: number) {
 export async function mockText(p: TextPayload): Promise<TextResult> {
   await sleep(400);
   const text = p.jsonMode
-    ? JSON.stringify(mockShots())
+    ? JSON.stringify(mockShots(extractShotCount(p.prompt) ?? 3))
     : `【测试文本】${p.prompt}\n\n（内置测试模型生成的占位内容，用于验证生成链路。）`;
   return {
     kind: "text",
@@ -36,10 +37,9 @@ export async function mockText(p: TextPayload): Promise<TextResult> {
   };
 }
 
-function mockShots() {
-  return [
+function mockShots(count = 3) {
+  const templates = [
     {
-      index: 1,
       duration: 6,
       sceneDesc: "雨夜街头，少年剑客缓步走入巷口，斗笠压低遮住半张脸",
       shotSize: "全景",
@@ -49,7 +49,6 @@ function mockShots() {
       cameraMove: "推镜",
     },
     {
-      index: 2,
       duration: 5,
       sceneDesc: "剑客抬头，眼神凌厉，右手按在剑柄上",
       shotSize: "近景",
@@ -59,7 +58,6 @@ function mockShots() {
       cameraMove: "固定机位",
     },
     {
-      index: 3,
       duration: 8,
       sceneDesc: "巷尾黑影缓缓现身，两人对峙，气氛凝固",
       shotSize: "中景",
@@ -69,6 +67,10 @@ function mockShots() {
       cameraMove: "摇镜",
     },
   ];
+  return Array.from({ length: Math.max(1, Math.round(count)) }, (_, i) => {
+    const t = templates[i % templates.length];
+    return { index: i + 1, ...t };
+  });
 }
 
 export async function mockImage(p: ImagePayload): Promise<BinaryResult> {

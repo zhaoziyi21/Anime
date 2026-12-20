@@ -145,6 +145,9 @@ export function NodeEditorPanel({
     (node.data.videoRes as "480p" | "720p" | "1080p") ?? "720p",
   );
   const [videoDur, setVideoDur] = useState((node.data.videoDur as number) ?? 5);
+  const [videoDurCustom, setVideoDurCustom] = useState(
+    !([5, 10, 15].includes((node.data.videoDur as number) ?? 5)),
+  );
   const [videoCamera, setVideoCamera] = useState((node.data.videoCamera as string) ?? "");
   const [audioMode, setAudioMode] = useState<"tts" | "voice" | "music">(
     (node.data.audioMode as "tts" | "voice" | "music") ?? "tts",
@@ -164,6 +167,8 @@ export function NodeEditorPanel({
   const [bindStyle, setBindStyle] = useState((savedBindings?.styleCardId as string | undefined) ?? "");
   // 首尾帧/参考模式冲突弹窗
   const [conflictDialog, setConflictDialog] = useState<{ onFirst: () => void; onReference: () => void } | null>(null);
+  // 时长超过模型上限的提示弹窗
+  const [durLimitMsg, setDurLimitMsg] = useState<string | null>(null);
 
   useEffect(() => {
     setLabel((node.data.label as string) ?? "");
@@ -176,6 +181,7 @@ export function NodeEditorPanel({
     setVideoRatio((node.data.videoRatio as string) ?? "16:9");
     setVideoRes((node.data.videoRes as "480p" | "720p" | "1080p") ?? "720p");
     setVideoDur((node.data.videoDur as number) ?? 5);
+    setVideoDurCustom(!([5, 10, 15].includes((node.data.videoDur as number) ?? 5)));
     setVideoCamera((node.data.videoCamera as string) ?? "");
     setAudioMode((node.data.audioMode as "tts" | "voice" | "music") ?? "tts");
     setAudioLang((node.data.audioLang as string) ?? "中文");
@@ -250,6 +256,16 @@ export function NodeEditorPanel({
     }
   }, [modelId, models]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // 模型切换后，若当前时长超过所选模型上限，回退到上限并提示
+  useEffect(() => {
+    const m = models.find((x) => x.id === modelId);
+    const max = m?.maxVideoSeconds;
+    if (max && videoDur > max) {
+      setVideoDur(max);
+      setDurLimitMsg(`当前模型「${m.name}」最长支持 ${max} 秒，已自动调整为 ${max} 秒。`);
+    }
+  }, [modelId, models]); // eslint-disable-line react-hooks/exhaustive-deps
+
   useEffect(() => {
     if (capability === "image" || capability === "video") {
       Promise.all(
@@ -302,6 +318,18 @@ export function NodeEditorPanel({
     "720p",
     "1080p",
   ];
+
+  // 设置视频时长：钳制到 1~15 秒；超过所选模型上限时回退到上限并弹出提示
+  function applyVideoDur(next: number) {
+    const v = Math.min(15, Math.max(1, next));
+    const max = selectedModel?.maxVideoSeconds;
+    if (max && v > max) {
+      setVideoDur(max);
+      setDurLimitMsg(`当前模型「${selectedModel?.name ?? "所选模型"}」最长支持 ${max} 秒，已自动调整为 ${max} 秒。`);
+    } else {
+      setVideoDur(v);
+    }
+  }
 
   const estimate = useCallback((): number => {
     const m = availableModels.find((x) => x.id === modelId);
@@ -1102,16 +1130,42 @@ export function NodeEditorPanel({
           </Field>
           <Field label="时长">
             <select
-              value={videoDur}
-              onChange={(e) => setVideoDur(parseInt(e.target.value))}
+              value={videoDurCustom ? "custom" : videoDur}
+              onChange={(e) => {
+                if (e.target.value === "custom") {
+                  setVideoDurCustom(true);
+                } else {
+                  setVideoDurCustom(false);
+                  applyVideoDur(parseInt(e.target.value, 10));
+                }
+              }}
               className="w-full rounded-lg border border-ink-200 bg-ink-50 px-2 py-2 text-sm outline-none"
             >
-              {[5, 10].map((s) => (
+              {[5, 10, 15].map((s) => (
                 <option key={s} value={s}>
                   {s} 秒
                 </option>
               ))}
+              <option value="custom">自定义…</option>
             </select>
+            {videoDurCustom && (
+              <input
+                type="number"
+                min={1}
+                max={15}
+                value={videoDur}
+                onChange={(e) => {
+                  const raw = e.target.value;
+                  const n = parseInt(raw, 10);
+                  if (raw === "" || Number.isNaN(n)) {
+                    setVideoDur(1);
+                  } else {
+                    applyVideoDur(n);
+                  }
+                }}
+                className="mt-1 w-full rounded-lg border border-ink-200 bg-ink-50 px-2 py-2 text-sm outline-none"
+              />
+            )}
           </Field>
           <Field label="运镜">
             <select
@@ -1357,6 +1411,23 @@ export function NodeEditorPanel({
                 className="rounded-lg border border-ink-200 px-4 py-2 text-sm text-ink-700 transition hover:bg-ink-50"
               >
                 使用全模态参考模式（忽略首尾帧指令）
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {durLimitMsg && (
+        <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/50 p-4">
+          <div className="w-full max-w-sm rounded-2xl bg-white p-5 shadow-soft">
+            <div className="mb-2 text-sm font-medium text-ink-800">时长超出模型上限</div>
+            <p className="mb-4 text-xs leading-relaxed text-ink-500">{durLimitMsg}</p>
+            <div className="flex justify-end">
+              <button
+                onClick={() => setDurLimitMsg(null)}
+                className="rounded-lg bg-brand px-4 py-2 text-sm font-medium text-white transition hover:bg-brand-600"
+              >
+                知道了
               </button>
             </div>
           </div>

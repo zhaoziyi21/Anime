@@ -62,7 +62,7 @@ export async function POST(req: Request) {
     return jsonError("当前文本模型不支持图片输入，请更换支持视觉的模型或移除图片连线", 400);
   }
 
-  // 一致性：解析绑定的卡 → 文字兜底 + 参考图 + 首帧锁脸
+  // 一致性：解析绑定的卡 → 文字兜底 + 参考图（不参与首帧）
   const resolved = await resolveBindings(user.id, bindings as CardBindings | undefined);
   if (resolved.textPrefix) {
     payload.prompt = `${resolved.textPrefix}\n${String(payload.prompt ?? "")}`;
@@ -72,8 +72,6 @@ export async function POST(req: Request) {
     payload.refImageUrls = [...existing, ...resolved.refImageUrls];
   }
   if (type === "VIDEO") {
-    if (resolved.firstFrameUrl && !payload.firstFrameUrl) payload.firstFrameUrl = resolved.firstFrameUrl;
-    if (resolved.firstFrameId && !payload.firstFrameId) payload.firstFrameId = resolved.firstFrameId;
     if (resolved.refImageIds.length) {
       const existing = (payload.refImageIds as string[] | undefined) ?? [];
       payload.refImageIds = [...existing, ...resolved.refImageIds];

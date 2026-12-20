@@ -73,7 +73,7 @@ button.bg-brand:active {
     border-color: var(--hairline);
   }
   ::selection {
-    background: var(--red-a15);
+    background: rgba(96, 165, 250, 0.4);
     color: var(--text);
   }
   h1 {

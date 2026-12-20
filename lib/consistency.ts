@@ -3,7 +3,8 @@ import { readFile } from "node:fs/promises";
 import { db } from "@/lib/db";
 import { absPath } from "@/lib/storage";
 
-// 一致性系统（MVP）：把绑定的卡解析为「文字兜底 + 参考图 + 首帧锁脸」。
+// 一致性系统（MVP）：把绑定的卡解析为「文字兜底 + 参考图」。
+// 绑定只作为参考素材，不参与首帧。
 // 提示词优先级由调用方控制：分镜最终提示词 > 卡自定义提示词 > 卡设定自动拼接。
 
 export type CardBindings = {
@@ -17,8 +18,6 @@ export type ResolvedBindings = {
   textPrefix: string; // 拼在生成提示词开头
   refImageUrls: string[]; // 参考图 URL（各卡首图）
   refImageIds: string[]; // 参考图资产 ID（Seedance 全模态参考用）
-  firstFrameUrl?: string; // 首个角色卡首图（图生视频首帧锁脸）
-  firstFrameId?: string; // 首帧资产 ID（Seedance 用）
 };
 
 type CardData = Record<string, unknown>;
@@ -105,20 +104,6 @@ export async function resolveBindings(
   collect(sceneIds);
   collect(itemIds);
   collect(styleIds);
-
-  // 首帧锁脸：按用户绑定顺序取第一个「角色卡且有图」的卡（不再依赖 DB 返回顺序）
-  let firstRoleImg: { asset: { id: string } } | undefined;
-  for (const id of roleIds) {
-    const c = byId.get(id);
-    if (c?.type === CardType.ROLE && c.images[0]) {
-      firstRoleImg = c.images[0];
-      break;
-    }
-  }
-  if (firstRoleImg) {
-    result.firstFrameUrl = `/api/files/${firstRoleImg.asset.id}`;
-    result.firstFrameId = firstRoleImg.asset.id;
-  }
 
   result.textPrefix = lines.join("\n");
   return result;
